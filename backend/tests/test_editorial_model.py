@@ -200,6 +200,49 @@ def test_reference_posts_excluded_from_gold_and_splits_and_counts_tracked():
     assert state["metrics"]["n_val"] + state["metrics"]["n_test"] <= 24
 
 
+def test_rolling_origin_splits_are_temporal_and_cluster_disjoint():
+    examples = []
+    for i in range(60):
+        examples.append({"label": i % 2, "source_kind": "editor_approved" if i % 2 else "editor_rejected",
+                         "cluster_id": i // 2, "created_at": f"2026-01-01T{i // 60:02d}:{i % 60:02d}:00"})
+    rows = list(range(60))
+    folds = em.rolling_origin_splits(examples, rows, rows)
+    assert 2 <= len(folds) <= 5
+    for fold in folds:
+        assert not (fold["train_clusters"] & fold["test_clusters"])
+        assert not (fold["val_clusters"] & fold["test_clusters"])
+        last_train = max(examples[n]["created_at"] for n in fold["train_rows"] + fold["val_rows"])
+        assert all(examples[n]["created_at"] > last_train for n in fold["test_rows"])
+
+
+def test_bootstrap_metrics_reports_na_for_small_test_and_ci_otherwise():
+    small = em.bootstrap_metrics([1, 0, 1], [0.9, 0.1, 0.8])
+    assert small["metrics_status"] == "н/д, недостаточно данных" and small["pr_auc"] is None
+    rng = np.random.default_rng(3)
+    y = np.asarray([1] * 20 + [0] * 20)
+    scores = y + rng.normal(0, 0.5, 40)
+    full = em.bootstrap_metrics(y, scores, rounds=200)
+    assert full["metrics_status"] == "ok"
+    for key in ("pr_auc_ci", "roc_auc_ci", "positive_rate_ci", "precision_at_5_ci", "precision_at_10_ci"):
+        low, high = full[key]
+        assert 0 <= low <= high <= 1
+
+
+def test_train_model_reports_rolling_cv():
+    rng = np.random.default_rng(8)
+    examples, vectors, features = [], [], {}
+    for i in range(120):
+        label = i % 2
+        examples.append({"label": label, "source_kind": "editor_approved" if label else "editor_rejected",
+                         "cluster_id": i, "created_at": f"2026-01-01T{i // 60:02d}:{i % 60:02d}:00"})
+        vectors.append(rng.normal(size=4) + (1 if label else -1) * np.asarray([2, 0, 0, 0]))
+        features[i] = {"coverage": 0.5}
+    state = em.train_model(examples, np.asarray(vectors), features)
+    cv = state["metrics"]["cv"]
+    assert cv["n_folds"] >= 2 and cv["n_test"] >= 20
+    assert cv["metrics_status"] == "ok" and cv["roc_auc"] > 0.8
+
+
 def test_training_with_single_class_is_untrained_and_scores_via_fallback():
     rng = np.random.default_rng(9)
     examples = [{"label": 1, "source_kind": "reference_channel", "cluster_id": None,

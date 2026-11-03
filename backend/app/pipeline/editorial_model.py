@@ -153,8 +153,8 @@ def _log_loss(y: np.ndarray, raw: np.ndarray) -> float:
     return -float(np.mean(y * np.log(np.maximum(p, 1e-9)) + (1 - y) * np.log(np.maximum(1 - p, 1e-9))))
 
 
-def _folds(y: np.ndarray, k: int = 5) -> list[np.ndarray]:
-    rng = np.random.default_rng(17)
+def _folds(y: np.ndarray, k: int = 5, seed: int = 17) -> list[np.ndarray]:
+    rng = np.random.default_rng(seed)
     buckets = [[] for _ in range(k)]
     for label in (0, 1):
         indices = np.flatnonzero(y == label)
@@ -164,14 +164,14 @@ def _folds(y: np.ndarray, k: int = 5) -> list[np.ndarray]:
     return [np.asarray(sorted(bucket), dtype=int) for bucket in buckets if bucket]
 
 
-def fit_taste(x, y, sample_weight=None, pi: float = 0.3, alphas=(0.05, 0.2, 0.5, 0.8, 1.0)) -> dict:
+def fit_taste(x, y, sample_weight=None, pi: float = 0.3, alphas=(0.05, 0.2, 0.5, 0.8, 1.0), seed: int = 17) -> dict:
     x = _normalize_rows(x).astype(np.float64)
     y = np.asarray(y, dtype=np.int8)
     weights = np.ones(len(y)) if sample_weight is None else np.asarray(sample_weight, dtype=np.float64)
     if len(np.unique(y)) < 2:
         w, b = fit_fisher(x, y, weights, pi=pi)
         return {"w": w, "b": b, "alpha": 1.0, "oof": np.full(len(y), b)}
-    folds = _folds(y, min(5, max(1, min(int((y == 0).sum()), int((y == 1).sum())))))
+    folds = _folds(y, min(5, max(1, min(int((y == 0).sum()), int((y == 1).sum())))), seed=seed)
     if not folds:
         w, b = fit_fisher(x, y, weights, pi=pi)
         return {"w": w, "b": b, "alpha": 1.0, "oof": np.full(len(y), b)}
@@ -323,18 +323,115 @@ def roc_auc(y, scores) -> float:
     return (float(ranks[y == 1].sum()) - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
 
 
-def roc_auc_ci(y, scores, rounds: int = 1000) -> list[float] | None:
+def roc_auc_ci(y, scores, rounds: int = 1000, seed: int = 17) -> list[float] | None:
     y = np.asarray(y, dtype=int)
     scores = np.asarray(scores, dtype=float)
     if len(np.unique(y)) < 2:
         return None
-    rng = np.random.default_rng(17)
+    rng = np.random.default_rng(seed)
     values = []
     for _ in range(rounds):
         indices = rng.integers(0, len(y), len(y))
         if len(np.unique(y[indices])) == 2:
             values.append(roc_auc(y[indices], scores[indices]))
     return [float(v) for v in np.percentile(values, [2.5, 97.5])] if values else None
+
+
+def precision_at_k(y, scores, k: int = 5) -> float:
+    y = np.asarray(y, dtype=int)
+    if not len(y) or k <= 0:
+        return 0.0
+    order = np.argsort(-np.asarray(scores, dtype=float), kind="stable")
+    return float(y[order[:min(k, len(y))]].mean())
+
+
+def bootstrap_metrics(y, scores, *, k: int = 5, selected_8=None, rounds: int = 1000, seed: int = 17) -> dict:
+    y = np.asarray(y, dtype=int)
+    scores = np.asarray(scores, dtype=float)
+    sel8 = np.asarray(selected_8, dtype=bool) if selected_8 is not None else np.zeros(len(y), dtype=bool)
+    pos_rate = float(y.mean()) if len(y) else None
+    if len(y) < 20 or len(np.unique(y)) < 2:
+        return {
+            "metrics_status": "н/д, недостаточно данных",
+            "pr_auc": None, "pr_auc_ci": None,
+            "roc_auc": None, "roc_auc_ci": None,
+            "positive_rate": pos_rate, "positive_rate_ci": None,
+            "precision_at_k": None, "precision_at_k_ci": None,
+            "precision_at_5": None, "precision_at_5_ci": None,
+            "precision_at_10": None, "precision_at_10_ci": None,
+            "precision_at_8": None, "precision_at_8_ci": None,
+        }
+    rng = np.random.default_rng(seed)
+    pr_vals, roc_vals, pos_vals, pk_vals, p5_vals, p10_vals, p8_vals = [], [], [], [], [], [], []
+    for _ in range(rounds):
+        idx = rng.integers(0, len(y), len(y))
+        sy, ss = y[idx], scores[idx]
+        pos_vals.append(float(sy.mean()))
+        pk_vals.append(precision_at_k(sy, ss, k))
+        p5_vals.append(precision_at_k(sy, ss, 5))
+        p10_vals.append(precision_at_k(sy, ss, 10))
+        if len(np.unique(sy)) == 2:
+            pr_vals.append(average_precision(sy, ss))
+            roc_vals.append(roc_auc(sy, ss))
+        if sel8.any():
+            ssel = sel8[idx]
+            if ssel.any():
+                p8_vals.append(float(sy[ssel].mean()))
+
+    def ci(vals: list[float]) -> list[float] | None:
+        return [float(v) for v in np.percentile(vals, [2.5, 97.5])] if vals else None
+
+    p8 = float(y[sel8].mean()) if sel8.any() else None
+    return {
+        "metrics_status": "ok",
+        "pr_auc": average_precision(y, scores), "pr_auc_ci": ci(pr_vals),
+        "roc_auc": roc_auc(y, scores), "roc_auc_ci": ci(roc_vals),
+        "positive_rate": pos_rate, "positive_rate_ci": ci(pos_vals),
+        "precision_at_k": precision_at_k(y, scores, k), "precision_at_k_ci": ci(pk_vals),
+        "precision_at_5": precision_at_k(y, scores, 5), "precision_at_5_ci": ci(p5_vals),
+        "precision_at_10": precision_at_k(y, scores, 10), "precision_at_10_ci": ci(p10_vals),
+        "precision_at_8": p8, "precision_at_8_ci": ci(p8_vals) if p8 is not None else None,
+    }
+
+
+def rolling_origin_splits(examples: list[dict], rows: list[int], gold_rows: list[int], max_folds: int = 5) -> list[dict]:
+    def observed_at(idx: int) -> str:
+        example = examples[idx]
+        return str((example.get("meta") or {}).get("published_at") or example.get("created_at") or "")
+
+    groups: dict[object, list[int]] = {}
+    for n in gold_rows:
+        cid = examples[rows[n]].get("cluster_id")
+        key = f"cid:{cid}" if cid is not None else f"row:{rows[n]}"
+        groups.setdefault(key, []).append(n)
+    ordered = sorted(groups.values(), key=lambda ns: (max(observed_at(rows[n]) for n in ns), max(rows[n] for n in ns)))
+    if len(gold_rows) < 12 or len(ordered) < 4:
+        return []
+    init_groups = max(3, len(ordered) // 2)
+    rem = ordered[init_groups:]
+    n_folds = min(max_folds, len(rem))
+    edges = np.linspace(0, len(rem), n_folds + 1, dtype=int)
+    folds = []
+    for f in range(n_folds):
+        history = ordered[:init_groups + int(edges[f])]
+        test_g = rem[int(edges[f]):int(edges[f + 1])]
+        val_count = max(1, int(math.ceil(0.2 * len(history))))
+        if len(history) - val_count < 2 or not test_g:
+            continue
+        train_g = history[:-val_count]
+        val_g = history[-val_count:]
+        future_g = rem[int(edges[f]):]
+        train_r = [n for g in train_g for n in g]
+        val_r = [n for g in val_g for n in g]
+        test_r = [n for g in test_g for n in g]
+        future_r = [n for g in future_g for n in g]
+        folds.append({
+            "train_rows": train_r, "val_rows": val_r, "test_rows": test_r, "future_rows": future_r,
+            "train_clusters": {examples[rows[n]].get("cluster_id") for n in train_r if examples[rows[n]].get("cluster_id") is not None},
+            "val_clusters": {examples[rows[n]].get("cluster_id") for n in val_r if examples[rows[n]].get("cluster_id") is not None},
+            "test_clusters": {examples[rows[n]].get("cluster_id") for n in test_r if examples[rows[n]].get("cluster_id") is not None},
+        })
+    return folds
 
 
 def fallback_score(feats: dict) -> tuple[float, dict[str, float]]:
@@ -411,6 +508,50 @@ def _compact_state(state: dict) -> dict:
 
 def serialized_state_size(state: dict) -> int:
     return len(json.dumps(_compact_state(state), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def rolling_cv(examples: list[dict], x: np.ndarray, y: np.ndarray, weights: np.ndarray, valid_vec: np.ndarray,
+               rows: list[int], gold_rows: list[int], *, pi: float = 0.3, seed: int = 17) -> dict:
+    """Rolling-origin CV по решениям редактора: тест всегда позже обучения, один cluster_id не попадает в разные части.
+    Оценивается скорер этапа A (вкус + контраст kNN); Platt подбирается на валидации каждого фолда."""
+    folds = rolling_origin_splits(examples, rows, gold_rows)
+    if not folds:
+        return {"metrics_status": "н/д, недостаточно данных", "n_folds": 0, "n_test": 0, "scorer": "A"}
+
+    def observed_at(idx: int) -> str:
+        example = examples[idx]
+        return str((example.get("meta") or {}).get("published_at") or example.get("created_at") or "")
+
+    neg_kind = np.asarray([e["source_kind"] in NEGATIVE_KINDS for e in examples])
+    pooled_y: list[int] = []
+    pooled_p: list[float] = []
+    for fold in folds:
+        held = {rows[n] for n in fold["val_rows"] + fold["future_rows"]}
+        held_clusters = fold["val_clusters"] | {examples[rows[n]].get("cluster_id") for n in fold["future_rows"]} - {None}
+        cutoff = min(observed_at(rows[n]) for n in fold["test_rows"])
+        fit_ids = [idx for idx, e in enumerate(examples)
+                   if valid_vec[idx] and idx not in held and e.get("cluster_id") not in held_clusters
+                   and (observed_at(idx) < cutoff or not observed_at(idx))]
+        fy = y[fit_ids]
+        if min(int((fy == 1).sum()), int((fy == 0).sum())) < MIN_CLASS_EXAMPLES:
+            continue
+        fx = x[fit_ids]
+        taste = fit_taste(fx, fy, weights[fit_ids], pi=pi, seed=seed)
+
+        def raw(idx: int) -> float:
+            pos, _ = top3_similarity(fx, x[idx], fy == 1)
+            neg, _ = top3_similarity(fx, x[idx], neg_kind[fit_ids])
+            return float(x[idx] @ taste["w"] + taste["b"]) + 2 * (pos - neg)
+
+        val_idx = [rows[n] for n in fold["val_rows"]]
+        test_idx = [rows[n] for n in fold["test_rows"]]
+        a, b = fit_platt([raw(i) for i in val_idx], y[val_idx], weights[val_idx])
+        pooled_p += [float(_sigmoid(a * raw(i) + b)) for i in test_idx]
+        pooled_y += [int(y[i]) for i in test_idx]
+    result = bootstrap_metrics(np.asarray(pooled_y, dtype=int), np.asarray(pooled_p, dtype=float), seed=seed)
+    result.update({"n_folds": len(folds), "n_test": len(pooled_y), "scorer": "A",
+                   "split": "rolling-origin, grouped by cluster_id"})
+    return result
 
 
 def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], criteria_vector=None,
@@ -548,6 +689,13 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
                "n_vector_title": int(valid_vec.sum()), "n_fit_pos": n_pos, "n_fit_neg": n_neg,
                "n_val": len(val_rows), "n_test": len(test_rows), "n_compared": 0,
                "paired_roc_auc": None, "paired_roc_auc_ci": None, "llm_roc_auc": None, "llm_roc_auc_ci": None}
+    if len(test_rows) < 20:
+        # Меньше 20 строк в отложенной выборке — точечные метрики не показываем, только счётчики.
+        metrics.update({"pr_auc": None, "roc_auc": None, "roc_auc_ci": None, "precision_at_8": None,
+                        "precision_at_8_ci": None, "metrics_status": "н/д, недостаточно данных"})
+    else:
+        metrics["metrics_status"] = "ok"
+    metrics["cv"] = rolling_cv(examples, x, y, weights, valid_vec, rows, gold_rows, pi=pi)
     compared = [(n, pos) for pos, n in enumerate(test_rows) if llm_scores and llm_scores.get(rows[n]) is not None]
     if compared:
         positions = [pos for _, pos in compared]
