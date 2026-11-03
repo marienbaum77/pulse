@@ -333,6 +333,17 @@ async def test_sync_examples_keeps_only_human_non_instant_gold_and_removes_stale
     assert {(r["hook_text"], r["source_kind"]) for r in rows} == {
         ("Человек одобрил", "editor_approved"), ("Человек отклонил", "editor_rejected"),
     }
+    await em.sync_examples(pid, include_auto_published=True)
+    with_auto = await db.fetchall(
+        "SELECT hook_text, source_kind, sample_weight FROM editorial_examples WHERE project_id = %s AND source_kind = 'auto_published'",
+        (pid,),
+    )
+    assert len(with_auto) == 1 and with_auto[0]["hook_text"] == "Автоматически одобрено"
+    assert abs(float(with_auto[0]["sample_weight"]) - 0.35) < 1e-5
+    await em.sync_examples(pid, include_auto_published=False)
+    assert not await db.fetchall(
+        "SELECT 1 FROM editorial_examples WHERE project_id = %s AND source_kind = 'auto_published'", (pid,),
+    )
 
 
 @pytest.mark.usefixtures("clean")

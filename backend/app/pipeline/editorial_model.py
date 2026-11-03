@@ -1,4 +1,12 @@
-"""Локальная редакционная модель: эталонные посты, решения редактора и замкнутая математика без генеративной модели."""
+"""Локальная редакционная модель: эталонные посты, решения редактора и замкнутая математика без генеративной модели.
+
+Ограничения сигналов (P2):
+- auto_published (публикации без approved_by) отключён по умолчанию: он частично имитирует отбор LLM/эвристик.
+  При явном включении (include_auto_published=True или EDITORIAL_INCLUDE_AUTO_PUBLISHED=1) попадает только в этап A
+  с малым весом 0.35 и никогда не входит в gold, калибровку или тест.
+- Сигнал «пропущен при выборе» (бывший PR-4) не используется: при автопубликации пропущенные сюжеты отражают
+  решение LLM-судьи, а не независимый выбор человека.
+"""
 import asyncio
 import json
 import logging
@@ -28,8 +36,8 @@ FEATURE_LABELS = {
     "anchor": "масштаб события", "criteria_fit": "критерии канала",
 }
 NEGATIVE_KINDS = frozenset({"reference_ad", "reference_weak", "editor_rejected"})
-SOURCE_PRIORITY = {"stream_unlabeled": 0, "reference_weak": 1, "reference_ad": 1, "reference_channel": 1,
-                   "editor_rejected": 2, "editor_approved": 2}
+SOURCE_PRIORITY = {"stream_unlabeled": 0, "auto_published": 1, "reference_weak": 1, "reference_ad": 1,
+                   "reference_channel": 1, "editor_rejected": 2, "editor_approved": 2}
 DEFAULT_DUP_SIM = 0.80
 DEFAULT_MATCH_SIM = 0.80
 DEFAULT_NEG_MARGIN = 0.03
@@ -581,7 +589,10 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
         for i, kind in enumerate(kinds)
     ], dtype=bool)
     human_gold_all = gold_all.copy()
-    rows = [idx for idx in sorted(feature_rows) if valid_vec[idx] and not kinds[idx].startswith("reference_")]
+    rows = [
+        idx for idx in sorted(feature_rows)
+        if valid_vec[idx] and not kinds[idx].startswith("reference_") and kinds[idx] != "auto_published"
+    ]
     gold_rows = [n for n, idx in enumerate(rows) if gold_all[idx]]
 
     def observed_at(idx: int) -> str:
@@ -818,10 +829,12 @@ async def _reference_examples(channel: str) -> list[dict]:
     return classify_reference_posts(sorted(newest, key=lambda p: p["published_at"]))
 
 
-async def sync_examples(project_id: int) -> dict:
+async def sync_examples(project_id: int, *, include_auto_published: bool | None = None) -> dict:
     project = await db.fetchone("SELECT * FROM projects WHERE id = %s", (project_id,))
     if not project:
-        return {"reference": 0, "editor": 0, "stream": 0}
+        return {"reference": 0, "editor": 0, "stream": 0, "auto_published": 0}
+    if include_auto_published is None:
+        include_auto_published = os.getenv("EDITORIAL_INCLUDE_AUTO_PUBLISHED", "").lower() in {"1", "true", "yes"}
     provider = get_provider()
     reference_count = 0
     channels = []
@@ -890,6 +903,36 @@ async def sync_examples(project_id: int) -> dict:
         await _upsert_example(project_id, example, vec)
         if vec is not None:
             editor_count += 1
+    auto_count = 0
+    if include_auto_published:
+        auto_rows = await db.fetchall(
+            "SELECT DISTINCT d.id, d.cluster_ids, d.created_at FROM drafts d JOIN publications p ON p.draft_id = d.id "
+            "WHERE d.project_id = %s AND p.status = 'sent' AND d.approved_by IS NULL AND NOT d.instant "
+            "AND cardinality(d.cluster_ids) > 0", (project_id,),
+        )
+        auto_clusters = await _cluster_vectors([r["cluster_ids"][0] for r in auto_rows], embed_titles=True)
+        for row in auto_rows:
+            cid = row["cluster_ids"][0]
+            cluster = auto_clusters.get(cid)
+            if not cluster or cluster["vector"] is None or cluster.get("vector_source") != "title":
+                continue
+            hook = extract_hook_text(cluster["title"])
+            if not hook:
+                continue
+            meta = {"draft_id": row["id"], "vector_source": "title", "imitation_warning": "llm_auto_published"}
+            if row.get("created_at") is not None:
+                meta["published_at"] = row["created_at"].isoformat()
+            await _upsert_example(
+                project_id,
+                {"label": 1, "source_kind": "auto_published", "hook_text": hook,
+                 "sample_weight": 0.35, "cluster_id": cid, "meta": meta},
+                cluster["vector"],
+            )
+            auto_count += 1
+    else:
+        await db.execute(
+            "DELETE FROM editorial_examples WHERE project_id = %s AND source_kind = 'auto_published'", (project_id,),
+        )
     positives = await db.fetchall(
         "SELECT hook_embedding FROM editorial_examples WHERE project_id = %s AND label = 1 AND hook_embedding IS NOT NULL "
         "AND COALESCE(meta->>'vector_source', 'title') = 'title'",
@@ -919,7 +962,7 @@ async def sync_examples(project_id: int) -> dict:
                                                "sample_weight": 0.3, "cluster_id": row["id"],
                                                "meta": {"vector_source": "title"}}, cluster["vector"])
             stream_count += 1
-    return {"reference": reference_count, "editor": editor_count, "stream": stream_count}
+    return {"reference": reference_count, "editor": editor_count, "stream": stream_count, "auto_published": auto_count}
 
 
 async def _feature_data(project_id: int, cluster_ids: list[int]) -> dict[int, dict]:
@@ -1048,11 +1091,14 @@ async def train_project(project_id: int) -> dict:
     examples = [e for e in examples if len(e["hook_embedding"]) == dim]
     vectors = np.asarray([e["hook_embedding"] for e in examples], dtype=np.float32)
     feature_rows: dict[int, dict] = {}
-    direct_ids = list({e["cluster_id"] for e in examples if e.get("cluster_id") is not None and not e["source_kind"].startswith("reference_")})
+    direct_ids = list({
+        e["cluster_id"] for e in examples
+        if e.get("cluster_id") is not None and not e["source_kind"].startswith("reference_") and e["source_kind"] != "auto_published"
+    })
     cluster_features = await _feature_data(project_id, direct_ids)
     for idx, example in enumerate(examples):
         cid = example.get("cluster_id")
-        if cid in cluster_features and not example["source_kind"].startswith("reference_"):
+        if cid in cluster_features and not example["source_kind"].startswith("reference_") and example["source_kind"] != "auto_published":
             feature_rows[idx] = dict(cluster_features[cid])
             scale, promo = anchor_features(example["hook_text"])
             feature_rows[idx]["anchor"] = max(0.0, scale - promo)

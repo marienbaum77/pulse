@@ -4,7 +4,7 @@ CREATE TABLE IF NOT EXISTS editorial_examples (
   label smallint NOT NULL CHECK (label IN (0, 1)),
   source_kind text NOT NULL CHECK (source_kind IN (
     'reference_channel', 'reference_ad', 'reference_weak',
-    'editor_approved', 'editor_rejected', 'stream_unlabeled'
+    'editor_approved', 'editor_rejected', 'stream_unlabeled', 'auto_published'
   )),
   hook_text text NOT NULL,
   hook_embedding vector,
