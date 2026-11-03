@@ -10,7 +10,7 @@ export interface Project {
   context_items: number; context_sentences: number; min_items: number; auto_retry_unknown: boolean; show_sources: boolean; active: boolean;
   content_profile: ContentProfile; curated_window_hours: number; source_cooldown_hours: number;
   instant_interest: number | null; instant_daily_limit: number; single_min_interest: number | null; slot_min_interest: number | null;
-  interest_criteria: string;
+  interest_criteria: string; interest_mode?: "llm" | "local";
   reference_tg_channels: string[];
   reply_related_days: number;
   /** Аспекты темы составила модель; правка вручную это отключает. Только для чтения. */

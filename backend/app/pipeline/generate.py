@@ -788,9 +788,9 @@ async def run_generation(payload: dict) -> list[int]:
         pool_size = max(top_n * 3, RATING_POOL)
         candidates = await select_clusters(project, pool_size, payload.get("content_kinds"))
         cooldown = bool(project["source_cooldown_hours"])
-        floor = project.get("slot_min_interest")
         from . import interest as interest_mod
-        if interest_mod.enabled(provider) and candidates:
+        floor = project.get("slot_min_interest") if interest_mod.thresholds_allowed(project) else None
+        if interest_mod.enabled(provider, project) and candidates:
             # С порогом оцениваем весь пул: отсечка может убрать первых, и следующие должны иметь оценку.
             limit = len(candidates) if cooldown or floor is not None else top_n
             candidates = await interest_mod.rank_by_interest(project, provider, candidates, limit)

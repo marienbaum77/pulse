@@ -231,3 +231,31 @@ async def test_api_regenerates_model_aspects_only_until_edited():
     r = await ed.put(f"/api/projects/{pid}", json=body(topic="Базы данных", topic_aspects=["СУБД", "индексы"]))
     assert r.json()["topic_aspects"] == ["СУБД", "индексы"]
     await ed.aclose()
+
+
+async def test_local_mode_blocks_instant_and_single_thresholds_until_stage_ab_with_t8():
+    pid = await _pipeline()
+    row = await db.fetchone(
+        "SELECT id FROM clusters WHERE project_id = %s AND state = 'open' AND mode = 'news' AND item_count >= 2 ORDER BY id LIMIT 1",
+        (pid,),
+    )
+    single = await db.fetchone(
+        "SELECT id FROM clusters WHERE project_id = %s AND state = 'open' AND mode = 'news' AND item_count = 1 ORDER BY id LIMIT 1",
+        (pid,),
+    )
+    await db.execute("UPDATE clusters SET interest = 9, interest_items = item_count WHERE id = ANY(%s)", ([row["id"], single["id"]],))
+    await db.execute(
+        "UPDATE projects SET interest_mode = 'local', instant_interest = 6, single_min_interest = 6 WHERE id = %s",
+        (pid,),
+    )
+    for state in (None, {"stage": "untrained"}, {"stage": "A_only"}, {"stage": "AB", "t8": None}):
+        await db.execute("UPDATE projects SET editorial_model_state = %s WHERE id = %s", (Jsonb(state) if state else None, pid))
+        project = await get_project(pid)
+        assert await queue_instant(project) == []
+        assert single["id"] not in _ids(await select_clusters(project, 100))
+        assert single["id"] in _ids(await select_clusters(project, 100, for_rating=True))
+
+    await db.execute("UPDATE projects SET editorial_model_state = %s WHERE id = %s", (Jsonb({"stage": "AB", "t8": 0.85}), pid))
+    project = await get_project(pid)
+    assert single["id"] in _ids(await select_clusters(project, 100))
+    assert set(await queue_instant(project)) == {row["id"], single["id"]}

@@ -13,12 +13,12 @@ const BLANK: ProjectInput = {
   weights: { coverage: 0.15, authority: 0.075, freshness: 0.1, velocity: 0.075, topic_fit: 0.6 },
   context_items: 6, context_sentences: 3, min_items: 2, auto_retry_unknown: false, show_sources: true, active: true,
   content_profile: "news", curated_window_hours: 336, source_cooldown_hours: 0,
-  instant_interest: null, instant_daily_limit: 3, single_min_interest: null, slot_min_interest: null, interest_criteria: "", reference_tg_channels: [], reply_related_days: 14,
+  instant_interest: null, instant_daily_limit: 3, single_min_interest: null, slot_min_interest: null, interest_criteria: "", interest_mode: "llm", reference_tg_channels: [], reply_related_days: 14,
 };
 const toInput = (p: Project): ProjectInput => { const { id: _id, prompt_version: _v, topic_aspects_auto: _a, ...rest } = p; return rest; };
 
 type EditorialState = {
-  stage: string; metrics_status?: string;
+  stage: string; interest_mode?: "llm" | "local"; thresholds_ready?: boolean; recommend_local?: boolean; metrics_status?: string;
   pr_auc: number | null; pr_auc_ci?: [number, number] | null;
   roc_auc: number | null; roc_auc_ci?: [number, number] | null;
   positive_rate: number | null; positive_rate_ci?: [number, number] | null;
@@ -189,6 +189,12 @@ export default function ProjectSettings() {
         </Section>
 
         <Section title="Редакционная модель">
+          <Field label="Режим оценки интересности" hint="Языковая модель рекомендуется новым проектам. Переключайте на локальную модель, когда накопится достаточно примеров и модель достигнет стадии AB.">
+            <select className="field max-w-[420px]" value={f.interest_mode ?? "llm"} onChange={(e) => set("interest_mode", e.target.value as "llm" | "local")} disabled={ro}>
+              <option value="llm">Языковая модель (LLM-судья, по умолчанию)</option>
+              <option value="local">Локальная редакционная модель</option>
+            </select>
+          </Field>
           <Field label="Эталонные Telegram-каналы" hint="До пяти публичных каналов, по одному @name или ссылке на строку. Их посты задают вкус локальной модели отбора; сами по себе они ничего не публикуют в ваш канал. Сохраните изменения перед переобучением.">
             <textarea className="field font-mono text-[13px]" rows={4} value={f.reference_tg_channels.join("\n")}
               onChange={(e) => set("reference_tg_channels", e.target.value.split("\n").map((v) => v.trim()).filter(Boolean))} disabled={ro} placeholder={"@example\nhttps://t.me/another"} />
@@ -199,6 +205,15 @@ export default function ProjectSettings() {
                 Стадия: <b>{editorial.data?.stage === "AB" ? "вкус и признаки сюжета" : editorial.data?.stage === "A_only" ? "только вкус, оценка не выше 7" : "модель ещё не обучена"}</b>
                 {editorial.data?.trained_at && <span className="block hint mt-1">Обучена: {new Date(editorial.data.trained_at).toLocaleString("ru-RU")}</span>}
               </div>
+              {editorial.data?.recommend_local && (f.interest_mode ?? "llm") === "llm" && (
+                <div className="text-sm">
+                  Рекомендация: локальная модель достигла стадии AB и откалибровала порог 8+ — можно переключить оценку интересности в локальный режим.{" "}
+                  {!ro && <button type="button" className="underline" onClick={() => set("interest_mode", "local")}>Выбрать локальный режим</button>}
+                </div>
+              )}
+              {(f.interest_mode ?? "llm") === "local" && !editorial.data?.thresholds_ready && (
+                <p className="hint">Автопубликация и пороги слотов в локальном режиме заблокированы до стадии AB и калибровки порога 8+: сейчас оценка используется только для сортировки сюжетов.</p>
+              )}
               {editorial.data && editorial.data.stage !== "untrained" && (
                 <div className="space-y-2 text-sm">
                   {editorial.data.n_test >= 20 && editorial.data.pr_auc != null && editorial.data.roc_auc != null ? (

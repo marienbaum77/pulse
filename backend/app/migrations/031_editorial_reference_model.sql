@@ -20,6 +20,7 @@ CREATE INDEX IF NOT EXISTS editorial_examples_project_cluster
   ON editorial_examples(project_id, cluster_id);
 
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS reference_tg_channels text[] NOT NULL DEFAULT '{}';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS interest_mode text NOT NULL DEFAULT 'llm' CHECK (interest_mode IN ('llm', 'local'));
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS editorial_model_state jsonb;
 ALTER TABLE projects ADD COLUMN IF NOT EXISTS editorial_actions_since_train int NOT NULL DEFAULT 0;
 ALTER TABLE clusters ADD COLUMN IF NOT EXISTS interest_model text;

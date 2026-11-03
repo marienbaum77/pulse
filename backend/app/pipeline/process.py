@@ -552,7 +552,7 @@ async def select_clusters(project: dict, limit: int, kinds: list[str] | None = N
     отсекает сюжеты, все источники которых уже дали пост за последние часы."""
     kinds = [k for k in (kinds or []) if k in CONTENT_KINDS]
     cooldown = int(project.get("source_cooldown_hours") or 0)
-    single = project.get("single_min_interest")
+    single = project.get("single_min_interest") if for_rating or interest_mod.thresholds_allowed(project) else None
     return await db.fetchall(
         f"SELECT c.id, c.title, c.score, c.item_count, c.source_count, c.state, c.mode, c.interest, {CLUSTER_KIND_SQL} AS kind, "
         "ARRAY(SELECT DISTINCT i.source_id FROM items i WHERE i.cluster_id = c.id AND i.status IN ('clustered', 'duplicate') "
@@ -576,7 +576,7 @@ async def select_clusters(project: dict, limit: int, kinds: list[str] | None = N
 
 async def instant_remaining(project: dict) -> int:
     """Сколько постов по порогу интересности ещё можно выпустить за последние 24 часа; 0 — порог выключен или лимит исчерпан."""
-    if project.get("instant_interest") is None:
+    if project.get("instant_interest") is None or not interest_mod.thresholds_allowed(project):
         return 0
     row = await db.fetchone(
         "SELECT count(*) AS n FROM drafts WHERE project_id = %s AND instant AND status <> 'failed' "
@@ -659,7 +659,7 @@ async def process_project(project_id: int) -> dict:
         stats["embedded"] = embedded
         stats["scored"] = await refresh_clusters(project)
         # Оценка интересности сюжетов (после скоринга); самые интересные публикуются сразу.
-        if interest_mod.enabled(provider):
+        if interest_mod.enabled(provider, project):
             candidates = await select_clusters(project, RATING_POOL, for_rating=True)
             if candidates:
                 await interest_mod.rank_by_interest(project, provider, candidates, limit=len(candidates))

@@ -18,7 +18,7 @@ PROJECT_COLS = (
     "id, name, topic, topic_aspects, language, tone, max_length, prompt_template, prompt_version, generation_mode, publish_mode, window_hours, "
     "sim_threshold, topic_threshold, weights, context_items, context_sentences, min_items, auto_retry_unknown, show_sources, active, "
     "content_profile, curated_window_hours, source_cooldown_hours, instant_interest, instant_daily_limit, single_min_interest, "
-    "slot_min_interest, topic_aspects_auto, interest_criteria, reference_tg_channels, reply_related_days, article_max_length, created_at"
+    "slot_min_interest, topic_aspects_auto, interest_criteria, interest_mode, reference_tg_channels, reply_related_days, article_max_length, created_at"
 )
 
 
@@ -58,6 +58,7 @@ class ProjectBody(BaseModel):
     slot_min_interest: float | None = Field(None, ge=0, le=10)
     # Чем канал считает материал сильным и слабым; пусто — стандартные критерии модели.
     interest_criteria: str = Field("", max_length=2000)
+    interest_mode: Literal["llm", "local"] = "llm"
     reference_tg_channels: list[str] = Field(default_factory=list, max_length=5)
     # Новый пост — ответ на связанный пост за последние N дней; 0 — не отвечать.
     reply_related_days: int = Field(14, ge=0, le=60)
@@ -173,13 +174,17 @@ async def update_project(pid: int, body: ProjectBody, user=Depends(editor)):
 
 
 async def _editorial_state(pid: int) -> dict:
-    row = await db.fetchone("SELECT editorial_model_state FROM projects WHERE id = %s", (pid,))
+    row = await db.fetchone("SELECT editorial_model_state, interest_mode FROM projects WHERE id = %s", (pid,))
     if not row:
         raise HTTPException(404, "Проект не найден")
     state = row["editorial_model_state"] or {}
     metrics = state.get("metrics") or {}
     cv = metrics.get("cv") or {}
+    ready = bool(state.get("stage") == "AB" and state.get("t8") is not None)
     return {"stage": state.get("stage", "untrained"),
+            "interest_mode": row.get("interest_mode") or "llm",
+            "thresholds_ready": ready,
+            "recommend_local": bool(ready and (row.get("interest_mode") or "llm") != "local"),
             "metrics_status": cv.get("metrics_status") or metrics.get("metrics_status", "н/д, недостаточно данных"),
             "pr_auc": cv.get("pr_auc") if cv else metrics.get("pr_auc"),
             "pr_auc_ci": cv.get("pr_auc_ci") if cv else metrics.get("pr_auc_ci"),

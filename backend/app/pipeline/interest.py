@@ -13,12 +13,25 @@ MAX_RATINGS_PER_RUN = 12  # новых оценок за проход: кажд�
 RERATE_GROWTH = 1.5
 
 
-def local_enabled() -> bool:
+def local_enabled(project: dict | None = None) -> bool:
+    if project and project.get("interest_mode") in {"llm", "local"}:
+        if project["interest_mode"] == "local":
+            return True
+        if get_settings().interest_mode == "local":
+            return True
+        return False
     return get_settings().interest_mode == "local"
 
 
-def enabled(provider) -> bool:
-    return local_enabled() or bool(getattr(provider, "supports_chat", False))
+def enabled(provider, project: dict | None = None) -> bool:
+    return local_enabled(project) or bool(getattr(provider, "supports_chat", False))
+
+
+def thresholds_allowed(project: dict | None = None) -> bool:
+    if not local_enabled(project):
+        return True
+    state = (project or {}).get("editorial_model_state") or {}
+    return state.get("stage") == "AB" and state.get("t8") is not None
 
 
 SYSTEM = """Ты — главный редактор новостного канала. Тематика: {topic}. Оцени, насколько сюжет интересен и полезен этой аудитории, по шкале от 0 до 10.
@@ -157,7 +170,7 @@ async def _rank_local(project: dict, candidates: list[dict], limit: int) -> list
 
 async def rank_by_interest(project: dict, provider, candidates: list[dict], limit: int) -> list[dict]:
     """Ранжирует кандидатов актуальной оценкой выбранной модели; сюжеты без оценки идут с нейтральными 5."""
-    if local_enabled():
+    if local_enabled(project):
         return await _rank_local(project, candidates, limit)
     rated: dict[int, float] = {}
     fresh = 0
