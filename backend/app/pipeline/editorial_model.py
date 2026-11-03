@@ -423,9 +423,18 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
     y = np.asarray([int(e["label"]) for e in examples], dtype=np.int8)
     weights = np.asarray([float(e.get("sample_weight", 1.0)) for e in examples])
     kinds = [e["source_kind"] for e in examples]
-    rows = sorted(set(feature_rows) | {idx for idx, kind in enumerate(kinds) if kind == "reference_channel"})
-    gold_all = np.asarray([kind in {"reference_channel", "editor_approved", "editor_rejected"} for kind in kinds])
-    human_gold_all = np.asarray([kind in {"editor_approved", "editor_rejected"} for kind in kinds])
+    valid_vec = np.asarray([
+        (e.get("meta") or {}).get("vector_source", "title") == "title"
+        and not bool((e.get("meta") or {}).get("excluded"))
+        for e in examples
+    ], dtype=bool)
+    reference_all = np.asarray([kind.startswith("reference_") and valid_vec[i] for i, kind in enumerate(kinds)], dtype=bool)
+    gold_all = np.asarray([
+        kind in {"editor_approved", "editor_rejected"} and valid_vec[i]
+        for i, kind in enumerate(kinds)
+    ], dtype=bool)
+    human_gold_all = gold_all.copy()
+    rows = [idx for idx in sorted(feature_rows) if valid_vec[idx] and not kinds[idx].startswith("reference_")]
     gold_rows = [n for n, idx in enumerate(rows) if gold_all[idx]]
 
     def observed_at(idx: int) -> str:
@@ -458,7 +467,7 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
     heldout_examples = {rows[n] for n in val_rows + test_rows}
     heldout_clusters = {examples[idx].get("cluster_id") for idx in heldout_examples if examples[idx].get("cluster_id") is not None}
     fit_example_ids = [idx for idx, example in enumerate(examples)
-                       if idx not in heldout_examples and example.get("cluster_id") not in heldout_clusters]
+                       if valid_vec[idx] and idx not in heldout_examples and example.get("cluster_id") not in heldout_clusters]
     fit_examples = np.asarray(fit_example_ids, dtype=int)
     fit_x, fit_y, fit_weights = x[fit_examples], y[fit_examples], weights[fit_examples]
     fit_kinds = np.asarray([kinds[idx] for idx in fit_example_ids])
@@ -533,8 +542,10 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
         positive_rate = float(test_y.mean())
     metrics = {"pr_auc": pr_auc, "roc_auc": auc, "roc_auc_ci": auc_ci,
                "positive_rate": positive_rate, "precision_at_8": precision, "precision_at_8_ci": precision_ci,
-               "n_pos": int((y == 1).sum()), "n_neg": int((y == 0).sum()), "n_gold": int(gold_all.sum()),
-               "n_human_gold": int(human_gold_all.sum()), "n_fit_pos": n_pos, "n_fit_neg": n_neg,
+               "n_pos": int((y[valid_vec] == 1).sum()), "n_neg": int((y[valid_vec] == 0).sum()),
+               "n_gold": int(gold_all.sum()), "n_gold_human": int(human_gold_all.sum()),
+               "n_human_gold": int(human_gold_all.sum()), "n_reference": int(reference_all.sum()),
+               "n_vector_title": int(valid_vec.sum()), "n_fit_pos": n_pos, "n_fit_neg": n_neg,
                "n_val": len(val_rows), "n_test": len(test_rows), "n_compared": 0,
                "paired_roc_auc": None, "paired_roc_auc_ci": None, "llm_roc_auc": None, "llm_roc_auc_ci": None}
     compared = [(n, pos) for pos, n in enumerate(test_rows) if llm_scores and llm_scores.get(rows[n]) is not None]
@@ -566,11 +577,13 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
     return _compact_state(state)
 
 
-async def _cluster_vectors(cluster_ids: list[int]) -> dict[int, dict]:
+async def _cluster_vectors(cluster_ids: list[int], *, embed_titles: bool = True) -> dict[int, dict]:
     if not cluster_ids:
         return {}
     clusters = await db.fetchall(
-        "SELECT id, project_id, title, centroid, source_count, item_count, last_seen, interest FROM clusters WHERE id = ANY(%s)",
+        "SELECT c.id, c.project_id, c.title, c.centroid, c.source_count, c.item_count, c.last_seen, c.interest, "
+        "EXISTS (SELECT 1 FROM items i WHERE i.cluster_id = c.id AND i.status = 'ignored') AS has_ignored "
+        "FROM clusters c WHERE c.id = ANY(%s)",
         (list(set(cluster_ids)),),
     )
     items = await db.fetchall(
@@ -583,11 +596,30 @@ async def _cluster_vectors(cluster_ids: list[int]) -> dict[int, dict]:
         if len(grouped[item["cluster_id"]]) < 8:
             grouped[item["cluster_id"]].append(item["title_embedding"])
     out = {}
+    missing_rows = []
     for row in clusters:
         vectors = [_unit(v) for v in grouped[row["id"]]]
         vectors = [v for v in vectors if v is not None]
-        vec = _unit(np.mean(vectors, axis=0)) if vectors else _unit(row.get("centroid"))
-        out[row["id"]] = {**row, "vector": vec}
+        if vectors:
+            out[row["id"]] = {**row, "vector": _unit(np.mean(vectors, axis=0)), "vector_source": "title"}
+        else:
+            out[row["id"]] = {**row, "vector": None, "vector_source": "missing"}
+            if embed_titles and not row["has_ignored"] and extract_hook_text(row.get("title") or ""):
+                missing_rows.append(row)
+    if missing_rows:
+        provider = get_provider()
+        for start in range(0, len(missing_rows), EMBED_BATCH):
+            batch = missing_rows[start:start + EMBED_BATCH]
+            try:
+                embedded = await provider.embed([r["title"] for r in batch], project_id=batch[0]["project_id"])
+            except Exception as e:
+                log.info("cluster title embedding failed: %s", e)
+                continue
+            for row, vec in zip(batch, embedded):
+                unit = _unit(vec)
+                if unit is not None:
+                    out[row["id"]]["vector"] = unit
+                    out[row["id"]]["vector_source"] = "title"
     return out
 
 
@@ -603,7 +635,7 @@ async def _upsert_example(project_id: int, example: dict, vector=None) -> None:
         "label = EXCLUDED.label, hook_embedding = EXCLUDED.hook_embedding, sample_weight = EXCLUDED.sample_weight, "
         "cluster_id = EXCLUDED.cluster_id, external_url = EXCLUDED.external_url, meta = EXCLUDED.meta, source_kind = EXCLUDED.source_kind "
         "WHERE CASE editorial_examples.source_kind "
-        "WHEN 'editor_approved' THEN 2 WHEN 'editor_rejected' THEN 2 WHEN 'stream_unlabeled' THEN 0 ELSE 1 END < %s",
+        "WHEN 'editor_approved' THEN 2 WHEN 'editor_rejected' THEN 2 WHEN 'stream_unlabeled' THEN 0 ELSE 1 END <= %s",
         (project_id, example["label"], example["source_kind"], example["hook_text"], vector,
          example.get("sample_weight", 1.0), example.get("cluster_id"), example.get("external_url"),
          Jsonb(example.get("meta") or {}), SOURCE_PRIORITY[example["source_kind"]]),
@@ -651,7 +683,13 @@ async def sync_examples(project_id: int) -> dict:
                 batch = examples[start:start + EMBED_BATCH]
                 vectors = await provider.embed([e["hook_text"] for e in batch], project_id=project_id)
                 for example, vector in zip(batch, vectors):
-                    await _upsert_example(project_id, example, vector)
+                    meta = dict(example.get("meta") or {})
+                    unit = _unit(vector)
+                    meta["vector_source"] = "title" if unit is not None else "missing"
+                    if unit is None:
+                        meta["excluded"] = True
+                    example["meta"] = meta
+                    await _upsert_example(project_id, example, unit)
             reference_count += len(examples)
         except Exception as e:
             log.info("reference channel %s not synchronized: %s", channel, e)
@@ -677,20 +715,28 @@ async def sync_examples(project_id: int) -> dict:
     relatives = {p["draft_id"]: p["relative"] for p in await stats.settled_posts(project_id)}
     decisions = [("editor_rejected", row, 3.0) for row in rejected]
     decisions += [("editor_approved", row, 3.0 * min(1.5, max(0.5, relatives.get(row["id"], 1.0)))) for row in approved]
-    vectors_by_cluster = await _cluster_vectors([row["cluster_ids"][0] for _, row, _ in decisions])
+    vectors_by_cluster = await _cluster_vectors([row["cluster_ids"][0] for _, row, _ in decisions], embed_titles=True)
     editor_count = 0
     for kind, row, weight in decisions:
         cid = row["cluster_ids"][0]
         cluster = vectors_by_cluster.get(cid)
-        if not cluster or cluster["vector"] is None:
+        if not cluster or cluster.get("has_ignored"):
             continue
-        example = {"label": int(kind == "editor_approved"), "source_kind": kind, "hook_text": extract_hook_text(cluster["title"]),
-                   "sample_weight": weight, "cluster_id": cid, "meta": {"draft_id": row["id"]}}
-        if example["hook_text"]:
-            await _upsert_example(project_id, example, cluster["vector"])
+        hook = extract_hook_text(cluster["title"])
+        if not hook:
+            continue
+        vec = cluster["vector"] if cluster.get("vector_source") == "title" else None
+        meta = {"draft_id": row["id"], "vector_source": "title" if vec is not None else "missing"}
+        if vec is None:
+            meta["excluded"] = True
+        example = {"label": int(kind == "editor_approved"), "source_kind": kind, "hook_text": hook,
+                   "sample_weight": weight, "cluster_id": cid, "meta": meta}
+        await _upsert_example(project_id, example, vec)
+        if vec is not None:
             editor_count += 1
     positives = await db.fetchall(
-        "SELECT hook_embedding FROM editorial_examples WHERE project_id = %s AND label = 1 AND hook_embedding IS NOT NULL",
+        "SELECT hook_embedding FROM editorial_examples WHERE project_id = %s AND label = 1 AND hook_embedding IS NOT NULL "
+        "AND COALESCE(meta->>'vector_source', 'title') = 'title'",
         (project_id,),
     )
     stream_count = 0
@@ -701,12 +747,12 @@ async def sync_examples(project_id: int) -> dict:
             "AND NOT EXISTS (SELECT 1 FROM drafts d WHERE c.id = ANY(d.cluster_ids)) "
             "ORDER BY c.last_seen DESC LIMIT %s", (project_id, limit),
         )
-        stream_vectors = await _cluster_vectors([r["id"] for r in stream])
+        stream_vectors = await _cluster_vectors([r["id"] for r in stream], embed_titles=True)
         positive_matrix = _normalize_rows([r["hook_embedding"] for r in positives])
         dup_sim = float(os.getenv("DUP_SIM", DEFAULT_DUP_SIM))
         for row in stream:
             cluster = stream_vectors.get(row["id"])
-            if not cluster or cluster["vector"] is None:
+            if not cluster or cluster["vector"] is None or cluster.get("vector_source") != "title":
                 continue
             if float(np.max(positive_matrix @ cluster["vector"])) >= dup_sim:
                 continue
@@ -714,13 +760,14 @@ async def sync_examples(project_id: int) -> dict:
             if not hook:
                 continue
             await _upsert_example(project_id, {"label": 0, "source_kind": "stream_unlabeled", "hook_text": hook,
-                                               "sample_weight": 0.3, "cluster_id": row["id"]}, cluster["vector"])
+                                               "sample_weight": 0.3, "cluster_id": row["id"],
+                                               "meta": {"vector_source": "title"}}, cluster["vector"])
             stream_count += 1
     return {"reference": reference_count, "editor": editor_count, "stream": stream_count}
 
 
 async def _feature_data(project_id: int, cluster_ids: list[int]) -> dict[int, dict]:
-    clusters = await _cluster_vectors(cluster_ids)
+    clusters = await _cluster_vectors(cluster_ids, embed_titles=False)
     if not clusters:
         return {}
     items = await db.fetchall(
@@ -765,7 +812,8 @@ async def load_bank(project_id: int, version: str) -> dict:
         return _BANK_CACHE[key]
     rows = await db.fetchall(
         "SELECT id, label, source_kind, hook_text, hook_embedding, cluster_id FROM editorial_examples "
-        "WHERE project_id = %s AND hook_embedding IS NOT NULL ORDER BY id", (project_id,),
+        "WHERE project_id = %s AND hook_embedding IS NOT NULL AND COALESCE(meta->>'vector_source', 'title') = 'title' ORDER BY id",
+        (project_id,),
     )
     dim_row = next((r for r in rows if r["hook_embedding"] is not None), None)
     dim = len(dim_row["hook_embedding"]) if dim_row else 0
@@ -835,7 +883,8 @@ async def evaluate_interest_local(project: dict, cluster_ids: list[int]) -> dict
 async def train_project(project_id: int) -> dict:
     project = await db.fetchone("SELECT * FROM projects WHERE id = %s", (project_id,))
     examples = await db.fetchall(
-        "SELECT * FROM editorial_examples WHERE project_id = %s AND hook_embedding IS NOT NULL ORDER BY id", (project_id,),
+        "SELECT * FROM editorial_examples WHERE project_id = %s AND hook_embedding IS NOT NULL "
+        "AND COALESCE(meta->>'vector_source', 'title') = 'title' ORDER BY id", (project_id,),
     )
     if not project or not examples:
         raise ValueError("Нет примеров для обучения редакционной модели")
@@ -843,32 +892,11 @@ async def train_project(project_id: int) -> dict:
     examples = [e for e in examples if len(e["hook_embedding"]) == dim]
     vectors = np.asarray([e["hook_embedding"] for e in examples], dtype=np.float32)
     feature_rows: dict[int, dict] = {}
-    direct_ids = [e["cluster_id"] for e in examples if e.get("cluster_id") is not None]
-    reference_indices = [i for i, e in enumerate(examples) if e["source_kind"] == "reference_channel" and e.get("cluster_id") is None]
-    candidates = await db.fetchall("SELECT id FROM clusters WHERE project_id = %s", (project_id,))
-    candidate_data = await _cluster_vectors([r["id"] for r in candidates])
-    matched_ids = set(direct_ids)
-    matches: dict[int, int] = {}
-    match_sim = float(os.getenv("MATCH_SIM", DEFAULT_MATCH_SIM))
-    for idx in reference_indices:
-        best, best_sim = None, match_sim
-        for cid, cluster in candidate_data.items():
-            if cluster["vector"] is None or len(cluster["vector"]) != dim:
-                continue
-            age = abs((examples[idx]["created_at"] - cluster["last_seen"]).total_seconds())
-            if age > 3 * 86400:
-                continue
-            similarity = float(_unit(vectors[idx]) @ cluster["vector"])
-            if similarity >= best_sim:
-                best, best_sim = cid, similarity
-        if best is not None:
-            matches[idx] = best
-            matched_ids.add(best)
-    cluster_features = await _feature_data(project_id, list(matched_ids))
+    direct_ids = list({e["cluster_id"] for e in examples if e.get("cluster_id") is not None and not e["source_kind"].startswith("reference_")})
+    cluster_features = await _feature_data(project_id, direct_ids)
     for idx, example in enumerate(examples):
-        cid = example.get("cluster_id") or matches.get(idx)
-        allowed = example["source_kind"] != "reference_ad" and example["source_kind"] != "reference_weak"
-        if cid in cluster_features and allowed:
+        cid = example.get("cluster_id")
+        if cid in cluster_features and not example["source_kind"].startswith("reference_"):
             feature_rows[idx] = dict(cluster_features[cid])
             scale, promo = anchor_features(example["hook_text"])
             feature_rows[idx]["anchor"] = max(0.0, scale - promo)
@@ -880,12 +908,17 @@ async def train_project(project_id: int) -> dict:
     if criteria_unit is not None and len(criteria_unit) == dim:
         for idx in feature_rows:
             feature_rows[idx]["criteria_fit"] = max(0.0, float(criteria_unit @ _unit(vectors[idx])))
+    interest_by_cid = {
+        r["id"]: r["interest"]
+        for r in (await db.fetchall("SELECT id, interest FROM clusters WHERE id = ANY(%s)", (direct_ids,)) if direct_ids else [])
+    }
     llm_scores = {}
     for idx, example in enumerate(examples):
         cid = example.get("cluster_id")
-        interest = candidate_data.get(cid, {}).get("interest")
+        interest = interest_by_cid.get(cid)
         if example["source_kind"] in {"editor_approved", "editor_rejected"} and interest is not None:
             llm_scores[idx] = float(interest)
+    match_sim = float(os.getenv("MATCH_SIM", DEFAULT_MATCH_SIM))
     state = train_model(examples, vectors, feature_rows, criteria_vector,
                         dup_sim=float(os.getenv("DUP_SIM", DEFAULT_DUP_SIM)), match_sim=match_sim,
                         neg_margin=float(os.getenv("NEG_MARGIN", DEFAULT_NEG_MARGIN)), llm_scores=llm_scores)

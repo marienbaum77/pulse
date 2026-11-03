@@ -165,26 +165,39 @@ def test_single_class_temporal_test_has_no_auc_or_precision_at_8():
     assert state["metrics"]["precision_at_8"] is None and state["t8"] is None
 
 
-def test_reference_posts_are_gold_and_use_publication_time():
+def test_reference_posts_excluded_from_gold_and_splits_and_counts_tracked():
     rng = np.random.default_rng(11)
     examples = []
     features = {}
-    for i in range(30):
-        reference = i % 2 == 0
-        observed = f"2026-01-{i + 1:02d}T00:00:00+00:00"
-        examples.append({"label": int(reference), "source_kind": "reference_channel" if reference else "editor_rejected",
-                         "cluster_id": None if reference else i,
-                         "created_at": "2026-11-03T00:00:00+00:00" if reference else observed,
-                         "meta": {"published_at": observed} if reference else {}})
-        if not reference:
+    for i in range(40):
+        if i < 16:
+            kind = "reference_channel" if i % 2 == 0 else "reference_weak"
+            label = 1 if kind == "reference_channel" else 0
+            cid = None
+        else:
+            label = i % 2
+            kind = "editor_approved" if label else "editor_rejected"
+            cid = i
             features[i] = {"coverage": 0.5}
+        examples.append({
+            "label": label, "source_kind": kind, "cluster_id": cid,
+            "created_at": f"2026-01-{i + 1:02d}T00:00:00+00:00",
+            "meta": {"vector_source": "title"},
+        })
+    examples.append({
+        "label": 1, "source_kind": "editor_approved", "cluster_id": 999,
+        "created_at": "2026-02-15T00:00:00+00:00",
+        "meta": {"vector_source": "centroid"},
+    })
+    features[len(examples) - 1] = {"coverage": 0.5}
     vectors = np.asarray([rng.normal(size=4) + (1 if row["label"] else -1) * np.asarray([2, 0, 0, 0])
                           for row in examples])
     state = em.train_model(examples, vectors, features)
-    assert state["metrics"]["n_gold"] == 30 and state["metrics"]["n_human_gold"] == 15
-    assert state["metrics"]["n_test"] == 6
-    assert state["metrics"]["positive_rate"] == 0.5
-    assert state["metrics"]["roc_auc"] is not None
+    assert state["metrics"]["n_gold"] == 24
+    assert state["metrics"]["n_gold_human"] == 24
+    assert state["metrics"]["n_reference"] == 16
+    assert state["metrics"]["n_vector_title"] == 40
+    assert state["metrics"]["n_val"] + state["metrics"]["n_test"] <= 24
 
 
 def test_training_with_single_class_is_untrained_and_scores_via_fallback():
@@ -280,13 +293,35 @@ async def test_sync_examples_keeps_only_human_non_instant_gold_and_removes_stale
 
 
 @pytest.mark.usefixtures("clean")
-async def test_cluster_vectors_fall_back_to_centroid_when_items_are_gone():
-    pid = await make_project(channel=False)
-    vector = np.zeros(256, dtype=np.float32)
-    vector[0] = 2
+async def test_editor_examples_embed_cluster_title_instead_of_centroid_and_mark_missing(monkeypatch):
+    pid = await make_project()
+    channel = await db.fetchone("SELECT id FROM channels WHERE project_id = %s", (pid,))
+    centroid = np.zeros(256, dtype=np.float32)
+    centroid[0] = 1.0
     cluster = await db.fetchone(
-        "INSERT INTO clusters(project_id, title, first_seen, last_seen, centroid) VALUES (%s,'Старый сюжет',now(),now(),%s) RETURNING id",
-        (pid, vector),
+        "INSERT INTO clusters(project_id, title, first_seen, last_seen, centroid) "
+        "VALUES (%s, 'Старый сюжет без материалов', now(), now(), %s) RETURNING id",
+        (pid, centroid),
     )
-    data = await em._cluster_vectors([cluster["id"]])
-    assert np.allclose(data[cluster["id"]]["vector"], np.asarray([1] + [0] * 255, dtype=np.float32))
+    draft = await db.fetchone(
+        "INSERT INTO drafts(project_id, cluster_ids, status, instant, approved_by) VALUES (%s, %s, 'approved', false, 1) RETURNING id",
+        (pid, [cluster["id"]]),
+    )
+    await db.execute("INSERT INTO publications(draft_id, channel_id, status) VALUES (%s, %s, 'sent')", (draft["id"], channel["id"]))
+    await em.sync_examples(pid)
+    rows = await db.fetchall(
+        "SELECT hook_text, source_kind, hook_embedding, meta FROM editorial_examples WHERE project_id = %s", (pid,),
+    )
+    assert len(rows) == 1
+    assert rows[0]["source_kind"] == "editor_approved"
+    assert rows[0]["meta"]["vector_source"] == "title"
+    assert rows[0]["hook_embedding"] is not None
+    assert not np.allclose(rows[0]["hook_embedding"], centroid)
+
+    provider = em.get_provider()
+    monkeypatch.setattr(provider, "embed", lambda texts, **kw: (_ for _ in ()).throw(RuntimeError("embed failed")))
+    await em.sync_examples(pid)
+    broken = await db.fetchone("SELECT hook_embedding, meta FROM editorial_examples WHERE project_id = %s", (pid,))
+    assert broken["hook_embedding"] is None
+    assert broken["meta"]["vector_source"] == "missing"
+    assert broken["meta"]["excluded"] is True
