@@ -231,6 +231,8 @@ def fit_platt(raw, y, sample_weight=None) -> tuple[float, float]:
     if len(raw) == 0 or len(np.unique(y)) < 2:
         return 1.0, 0.0
     beta = fit_logistic(raw, y, sample_weight, l2=0.01)
+    if float(beta[1]) <= 1e-3:
+        return 1.0, 0.0
     return float(beta[1]), float(beta[0])
 
 
@@ -408,7 +410,16 @@ def rolling_origin_splits(examples: list[dict], rows: list[int], gold_rows: list
     if len(gold_rows) < 12 or len(ordered) < 4:
         return []
     init_groups = max(3, len(ordered) // 2)
+    while init_groups < len(ordered):
+        val_c = max(1, int(math.ceil(0.2 * init_groups)))
+        train_r = [n for g in ordered[:max(0, init_groups - val_c)] for n in g]
+        labels = [int(examples[rows[n]]["label"]) for n in train_r]
+        if min(labels.count(1), labels.count(0)) >= MIN_CLASS_EXAMPLES:
+            break
+        init_groups += 1
     rem = ordered[init_groups:]
+    if not rem:
+        return []
     n_folds = min(max_folds, len(rem))
     edges = np.linspace(0, len(rem), n_folds + 1, dtype=int)
     folds = []
@@ -517,23 +528,18 @@ def rolling_cv(examples: list[dict], x: np.ndarray, y: np.ndarray, weights: np.n
     folds = rolling_origin_splits(examples, rows, gold_rows)
     if not folds:
         return {"metrics_status": "н/д, недостаточно данных", "n_folds": 0, "n_test": 0, "scorer": "A"}
-
-    def observed_at(idx: int) -> str:
-        example = examples[idx]
-        return str((example.get("meta") or {}).get("published_at") or example.get("created_at") or "")
-
     neg_kind = np.asarray([e["source_kind"] in NEGATIVE_KINDS for e in examples])
     pooled_y: list[int] = []
     pooled_p: list[float] = []
     for fold in folds:
         held = {rows[n] for n in fold["val_rows"] + fold["future_rows"]}
-        held_clusters = fold["val_clusters"] | {examples[rows[n]].get("cluster_id") for n in fold["future_rows"]} - {None}
-        cutoff = min(observed_at(rows[n]) for n in fold["test_rows"])
+        held_clusters = (fold["val_clusters"] | {examples[rows[n]].get("cluster_id") for n in fold["future_rows"]}) - {None}
         fit_ids = [idx for idx, e in enumerate(examples)
-                   if valid_vec[idx] and idx not in held and e.get("cluster_id") not in held_clusters
-                   and (observed_at(idx) < cutoff or not observed_at(idx))]
+                   if valid_vec[idx] and idx not in held and e.get("cluster_id") not in held_clusters]
         fy = y[fit_ids]
-        if min(int((fy == 1).sum()), int((fy == 0).sum())) < MIN_CLASS_EXAMPLES:
+        train_gold_y = y[[rows[n] for n in fold["train_rows"]]]
+        if (min(int((fy == 1).sum()), int((fy == 0).sum())) < MIN_CLASS_EXAMPLES
+                or min(int((train_gold_y == 1).sum()), int((train_gold_y == 0).sum())) < MIN_CLASS_EXAMPLES):
             continue
         fx = x[fit_ids]
         taste = fit_taste(fx, fy, weights[fit_ids], pi=pi, seed=seed)
@@ -875,6 +881,8 @@ async def sync_examples(project_id: int) -> dict:
             continue
         vec = cluster["vector"] if cluster.get("vector_source") == "title" else None
         meta = {"draft_id": row["id"], "vector_source": "title" if vec is not None else "missing"}
+        if row.get("created_at") is not None:
+            meta["published_at"] = row["created_at"].isoformat()
         if vec is None:
             meta["excluded"] = True
         example = {"label": int(kind == "editor_approved"), "source_kind": kind, "hook_text": hook,

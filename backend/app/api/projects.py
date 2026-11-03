@@ -178,17 +178,30 @@ async def _editorial_state(pid: int) -> dict:
         raise HTTPException(404, "Проект не найден")
     state = row["editorial_model_state"] or {}
     metrics = state.get("metrics") or {}
-    return {"stage": state.get("stage", "untrained"), "pr_auc": metrics.get("pr_auc"),
-            "roc_auc": metrics.get("roc_auc"), "roc_auc_ci": metrics.get("roc_auc_ci"),
-            "positive_rate": metrics.get("positive_rate"), "paired_roc_auc": metrics.get("paired_roc_auc"),
+    cv = metrics.get("cv") or {}
+    return {"stage": state.get("stage", "untrained"),
+            "metrics_status": cv.get("metrics_status") or metrics.get("metrics_status", "н/д, недостаточно данных"),
+            "pr_auc": cv.get("pr_auc") if cv else metrics.get("pr_auc"),
+            "pr_auc_ci": cv.get("pr_auc_ci") if cv else metrics.get("pr_auc_ci"),
+            "roc_auc": cv.get("roc_auc") if cv else metrics.get("roc_auc"),
+            "roc_auc_ci": cv.get("roc_auc_ci") if cv else metrics.get("roc_auc_ci"),
+            "positive_rate": cv.get("positive_rate") if cv else metrics.get("positive_rate"),
+            "positive_rate_ci": cv.get("positive_rate_ci") if cv else metrics.get("positive_rate_ci"),
+            "precision_at_5": cv.get("precision_at_5") if cv else metrics.get("precision_at_5"),
+            "precision_at_5_ci": cv.get("precision_at_5_ci") if cv else metrics.get("precision_at_5_ci"),
+            "precision_at_8": metrics.get("precision_at_8"),
+            "precision_at_8_ci": metrics.get("precision_at_8_ci"),
+            "paired_roc_auc": metrics.get("paired_roc_auc"),
             "llm_roc_auc": metrics.get("llm_roc_auc"), "llm_roc_auc_ci": metrics.get("llm_roc_auc_ci"),
-            "precision_at_8": metrics.get("precision_at_8"), "n_pos": metrics.get("n_pos", 0),
-            "n_neg": metrics.get("n_neg", 0), "n_gold": metrics.get("n_gold", 0),
+            "n_pos": metrics.get("n_pos", 0), "n_neg": metrics.get("n_neg", 0),
+            "n_gold": metrics.get("n_gold", 0),
             "n_gold_human": metrics.get("n_gold_human", metrics.get("n_human_gold", 0)),
             "n_human_gold": metrics.get("n_human_gold", metrics.get("n_gold_human", 0)),
             "n_reference": metrics.get("n_reference", 0), "n_vector_title": metrics.get("n_vector_title", 0),
             "n_fit_pos": metrics.get("n_fit_pos", 0), "n_fit_neg": metrics.get("n_fit_neg", 0),
-            "n_test": metrics.get("n_test", 0), "n_compared": metrics.get("n_compared", 0),
+            "n_test": cv.get("n_test", metrics.get("n_test", 0)),
+            "n_folds": cv.get("n_folds", 0),
+            "n_compared": metrics.get("n_compared", 0),
             "trained_at": state.get("trained_at"), "top_features": state.get("top_features") or []}
 
 

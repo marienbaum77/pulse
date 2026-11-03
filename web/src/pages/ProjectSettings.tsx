@@ -18,13 +18,18 @@ const BLANK: ProjectInput = {
 const toInput = (p: Project): ProjectInput => { const { id: _id, prompt_version: _v, topic_aspects_auto: _a, ...rest } = p; return rest; };
 
 type EditorialState = {
-  stage: string; pr_auc: number | null; roc_auc: number | null; positive_rate: number | null;
+  stage: string; metrics_status?: string;
+  pr_auc: number | null; pr_auc_ci?: [number, number] | null;
+  roc_auc: number | null; roc_auc_ci?: [number, number] | null;
+  positive_rate: number | null; positive_rate_ci?: [number, number] | null;
+  precision_at_5?: number | null; precision_at_5_ci?: [number, number] | null;
   paired_roc_auc: number | null; llm_roc_auc: number | null; precision_at_8: number | null;
   n_pos: number; n_neg: number; n_gold: number; n_gold_human: number; n_human_gold: number;
   n_reference: number; n_vector_title: number; n_fit_pos: number; n_fit_neg: number;
-  n_test: number; n_compared: number;
+  n_test: number; n_folds?: number; n_compared: number;
   trained_at: string | null; top_features: { name: string; weight: number }[];
 };
+const fmtCi = (ci?: [number, number] | null) => (ci ? ` [${ci[0].toFixed(3)}, ${ci[1].toFixed(3)}]` : "");
 
 export default function ProjectSettings() {
   const { project, loading, setProjectId } = useProject();
@@ -195,14 +200,23 @@ export default function ProjectSettings() {
                 {editorial.data?.trained_at && <span className="block hint mt-1">Обучена: {new Date(editorial.data.trained_at).toLocaleString("ru-RU")}</span>}
               </div>
               {editorial.data && editorial.data.stage !== "untrained" && (
-                <div className="grid sm:grid-cols-3 gap-3 text-sm">
-                  <span>PR-AUC (тест, n={editorial.data.n_test}): <b className="num">{editorial.data.pr_auc == null ? "н/д" : editorial.data.pr_auc.toFixed(3)}</b></span>
-                  <span>ROC-AUC (тест): <b className="num">{editorial.data.roc_auc == null ? "н/д" : editorial.data.roc_auc.toFixed(3)}</b></span>
-                  <span>Доля позитивов (база): <b className="num">{editorial.data.positive_rate == null ? "н/д" : editorial.data.positive_rate.toFixed(3)}</b></span>
-                  {editorial.data.n_compared > 0 && <span>ROC-AUC на {editorial.data.n_compared} общих строках: <b className="num">{editorial.data.paired_roc_auc == null ? "н/д" : editorial.data.paired_roc_auc.toFixed(3)}</b> локальная / <b className="num">{editorial.data.llm_roc_auc == null ? "н/д" : editorial.data.llm_roc_auc.toFixed(3)}</b> LLM</span>}
-                  {editorial.data.stage === "AB" && <span>Precision при 8+ (тест): <b className="num">{editorial.data.precision_at_8 == null ? "н/д" : editorial.data.precision_at_8.toFixed(3)}</b></span>}
-                  {editorial.data.stage === "A_only" && <span>Для этапа B в обучении: <b className="num">{editorial.data.n_fit_pos} позитивов / {editorial.data.n_fit_neg} негативов</b>; нужно минимум по 30, слабый поток не считается.</span>}
-                  <span>Примеров: <b className="num">{editorial.data.n_pos + editorial.data.n_neg}</b> (решений человека: {editorial.data.n_gold}, эталонных постов: {editorial.data.n_reference})</span>
+                <div className="space-y-2 text-sm">
+                  {editorial.data.n_test >= 20 && editorial.data.pr_auc != null && editorial.data.roc_auc != null ? (
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <span>PR-AUC (скользящий тест, n={editorial.data.n_test}): <b className="num">{editorial.data.pr_auc.toFixed(3)}{fmtCi(editorial.data.pr_auc_ci)}</b></span>
+                      <span>ROC-AUC (скользящий тест): <b className="num">{editorial.data.roc_auc.toFixed(3)}{fmtCi(editorial.data.roc_auc_ci)}</b></span>
+                      <span>Доля позитивов (база): <b className="num">{editorial.data.positive_rate == null ? "н/д" : `${editorial.data.positive_rate.toFixed(3)}${fmtCi(editorial.data.positive_rate_ci)}`}</b></span>
+                      <span>Precision@5: <b className="num">{editorial.data.precision_at_5 == null ? "н/д" : `${editorial.data.precision_at_5.toFixed(3)}${fmtCi(editorial.data.precision_at_5_ci)}`}</b></span>
+                      {editorial.data.stage === "AB" && <span>Precision при 8+ (тест): <b className="num">{editorial.data.precision_at_8 == null ? "н/д" : editorial.data.precision_at_8.toFixed(3)}</b></span>}
+                    </div>
+                  ) : (
+                    <p className="hint">Метрики качества (ROC-AUC, PR-AUC, Precision@K): н/д, недостаточно данных — нужно не менее 20 тестовых решений редактора обоих классов (сейчас в тесте: {editorial.data.n_test}).</p>
+                  )}
+                  <div className="grid sm:grid-cols-2 gap-3">
+                    {editorial.data.n_compared > 0 && <span>ROC-AUC на {editorial.data.n_compared} общих строках: <b className="num">{editorial.data.paired_roc_auc == null ? "н/д" : editorial.data.paired_roc_auc.toFixed(3)}</b> локальная / <b className="num">{editorial.data.llm_roc_auc == null ? "н/д" : editorial.data.llm_roc_auc.toFixed(3)}</b> LLM</span>}
+                    {editorial.data.stage === "A_only" && <span>Для этапа B в обучении: <b className="num">{editorial.data.n_fit_pos} позитивов / {editorial.data.n_fit_neg} негативов</b>; нужно минимум по 30, слабый поток не считается.</span>}
+                    <span>Примеров: <b className="num">{editorial.data.n_pos + editorial.data.n_neg}</b> (решений человека: {editorial.data.n_gold}, эталонных постов: {editorial.data.n_reference})</span>
+                  </div>
                 </div>
               )}
               {!ro && <button type="button" className="btn btn-sm" disabled={retrain.isPending} onClick={() => retrain.mutate()}>{retrain.isPending ? "Ставим в очередь…" : "Переобучить"}</button>}
