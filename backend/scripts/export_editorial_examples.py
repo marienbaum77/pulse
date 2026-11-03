@@ -21,7 +21,7 @@ async def export(project_id: int) -> list[dict]:
     try:
         rows = await db.fetchall(
             "SELECT e.id, e.label, e.source_kind, e.hook_text, e.sample_weight, e.cluster_id, "
-            "COALESCE(NULLIF(e.meta->>'published_at', '')::timestamptz, e.created_at) AS observed_at, "
+            "COALESCE(NULLIF(e.meta->>'decided_at', '')::timestamptz, NULLIF(e.meta->>'published_at', '')::timestamptz, e.created_at) AS observed_at, "
             "COALESCE(c.source_count, 0) AS source_count, "
             "COALESCE((SELECT count(*) FROM items i WHERE i.cluster_id = e.cluster_id AND i.status = 'clustered' "
             "AND i.published_at >= now() - interval '6 hours'), 0) AS recent_items, "

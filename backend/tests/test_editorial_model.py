@@ -379,3 +379,72 @@ async def test_editor_examples_embed_cluster_title_instead_of_centroid_and_mark_
     assert broken["hook_embedding"] is None
     assert broken["meta"]["vector_source"] == "missing"
     assert broken["meta"]["excluded"] is True
+
+
+@pytest.mark.usefixtures("clean")
+async def test_temporal_splits_and_sync_use_decided_at_instead_of_created_at():
+    # 1. Проверяем, что _temporal_split и rolling_origin_splits сортируют по meta.decided_at, а не по created_at
+    examples = []
+    for i in range(60):
+        # created_at идёт в обратном порядке к decided_at
+        created = f"2026-03-{60 - i:02d}T00:00:00+00:00" if 60 - i <= 31 else f"2026-02-{60 - i - 31:02d}T00:00:00+00:00"
+        decided = f"2026-01-{(i // 2) + 1:02d}T{(i % 2) * 12:02d}:00:00+00:00"
+        examples.append({
+            "label": i % 2,
+            "source_kind": "editor_approved" if i % 2 else "editor_rejected",
+            "cluster_id": i,
+            "created_at": created,
+            "meta": {"decided_at": decided, "vector_source": "title"},
+        })
+    rows = list(range(60))
+    folds = em.rolling_origin_splits(examples, rows, rows)
+    assert len(folds) >= 2
+    for fold in folds:
+        last_train_decided = max(examples[n]["meta"]["decided_at"] for n in fold["train_rows"] + fold["val_rows"])
+        assert all(examples[n]["meta"]["decided_at"] > last_train_decided for n in fold["test_rows"])
+
+    # 2. Проверяем, что sync_examples записывает и обновляет meta.decided_at из publications.sent_at / drafts.updated_at
+    pid = await make_project()
+    channel = await db.fetchone("SELECT id FROM channels WHERE project_id = %s", (pid,))
+    vector = np.zeros(256, dtype=np.float32)
+    vector[0] = 1.0
+    t_early = datetime(2026, 1, 10, 12, 0, tzinfo=timezone.utc)
+    t_late = datetime(2026, 1, 20, 15, 30, tzinfo=timezone.utc)
+    c_app = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, first_seen, last_seen) VALUES (%s, 'Одобренный сюжет', %s, %s) RETURNING id",
+        (pid, t_early, t_early),
+    )
+    c_rej = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, first_seen, last_seen) VALUES (%s, 'Отклонённый сюжет', %s, %s) RETURNING id",
+        (pid, t_early, t_early),
+    )
+    for cid, h, title in ((c_app["id"], "h-app", "Одобренный сюжет"), (c_rej["id"], "h-rej", "Отклонённый сюжет")):
+        await db.execute(
+            "INSERT INTO items(project_id, url_hash, title, published_at, status, cluster_id, title_embedding) "
+            "VALUES (%s, %s, %s, %s, 'clustered', %s, %s)",
+            (pid, h, title, t_early, cid, vector),
+        )
+    d_app = await db.fetchone(
+        "INSERT INTO drafts(project_id, cluster_ids, status, instant, approved_by, created_at, updated_at) "
+        "VALUES (%s, %s, 'approved', false, 1, %s, %s) RETURNING id",
+        (pid, [c_app["id"]], t_early, t_early),
+    )
+    await db.execute(
+        "INSERT INTO publications(draft_id, channel_id, status, sent_at) VALUES (%s, %s, 'sent', %s)",
+        (d_app["id"], channel["id"], t_late),
+    )
+    await db.execute(
+        "INSERT INTO drafts(project_id, cluster_ids, status, instant, created_at, updated_at) "
+        "VALUES (%s, %s, 'rejected', false, %s, %s)",
+        (pid, [c_rej["id"]], t_early, t_late),
+    )
+    await em.sync_examples(pid)
+    synced = await db.fetchall(
+        "SELECT source_kind, created_at, meta FROM editorial_examples WHERE project_id = %s ORDER BY source_kind",
+        (pid,),
+    )
+    assert len(synced) == 2
+    for row in synced:
+        assert row["meta"].get("decided_at") is not None
+        assert row["meta"]["decided_at"].startswith("2026-01-20T15:30:00")
+

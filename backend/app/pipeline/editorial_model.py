@@ -404,10 +404,14 @@ def bootstrap_metrics(y, scores, *, k: int = 5, selected_8=None, rounds: int = 1
     }
 
 
+def _observed_at(example: dict) -> str:
+    meta = example.get("meta") or {}
+    return str(meta.get("decided_at") or meta.get("published_at") or example.get("decided_at") or example.get("created_at") or "")
+
+
 def rolling_origin_splits(examples: list[dict], rows: list[int], gold_rows: list[int], max_folds: int = 5) -> list[dict]:
     def observed_at(idx: int) -> str:
-        example = examples[idx]
-        return str((example.get("meta") or {}).get("published_at") or example.get("created_at") or "")
+        return _observed_at(examples[idx])
 
     groups: dict[object, list[int]] = {}
     for n in gold_rows:
@@ -534,8 +538,7 @@ def rolling_cv(examples: list[dict], x: np.ndarray, y: np.ndarray, weights: np.n
     """Rolling-origin CV по решениям редактора: тест всегда позже обучения, один cluster_id не попадает в разные части.
     Оценивается скорер этапа A (вкус + контраст kNN); Platt подбирается на валидации каждого фолда."""
     def observed_at(idx: int) -> str:
-        example = examples[idx]
-        return str((example.get("meta") or {}).get("published_at") or example.get("created_at") or "")
+        return _observed_at(examples[idx])
 
     folds = rolling_origin_splits(examples, rows, gold_rows)
     if not folds:
@@ -620,8 +623,7 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
     gold_rows = [n for n, idx in enumerate(rows) if gold_all[idx]]
 
     def observed_at(idx: int) -> str:
-        example = examples[idx]
-        return str((example.get("meta") or {}).get("published_at") or example.get("created_at") or "")
+        return _observed_at(examples[idx])
 
     groups: dict[object, list[int]] = {}
     for n in gold_rows:
@@ -908,13 +910,16 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
         (project_id,),
     )
     rejected = await db.fetchall(
-        "SELECT id, cluster_ids, created_at FROM drafts WHERE project_id = %s AND status = 'rejected' "
-        "AND NOT instant AND cardinality(cluster_ids) > 0", (project_id,),
+        "SELECT id, cluster_ids, COALESCE(updated_at, created_at) AS decided_at, created_at FROM drafts "
+        "WHERE project_id = %s AND status = 'rejected' AND NOT instant AND cardinality(cluster_ids) > 0",
+        (project_id,),
     )
     approved = await db.fetchall(
-        "SELECT DISTINCT d.id, d.cluster_ids, d.created_at FROM drafts d JOIN publications p ON p.draft_id = d.id "
+        "SELECT d.id, d.cluster_ids, COALESCE(MAX(p.sent_at), d.updated_at, d.created_at) AS decided_at, d.created_at "
+        "FROM drafts d JOIN publications p ON p.draft_id = d.id "
         "WHERE d.project_id = %s AND p.status = 'sent' AND d.approved_by IS NOT NULL AND NOT d.instant "
-        "AND cardinality(d.cluster_ids) > 0", (project_id,),
+        "AND cardinality(d.cluster_ids) > 0 GROUP BY d.id, d.cluster_ids, d.updated_at, d.created_at",
+        (project_id,),
     )
     relatives = {p["draft_id"]: p["relative"] for p in await stats.settled_posts(project_id)}
     manual_rows = await db.fetchall(
@@ -940,8 +945,10 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
             continue
         vec = cluster["vector"] if cluster.get("vector_source") == "title" else None
         meta = {"draft_id": row["id"], "vector_source": "title" if vec is not None else "missing"}
-        if row.get("created_at") is not None:
-            meta["published_at"] = row["created_at"].isoformat()
+        decided = row.get("decided_at") or row.get("created_at")
+        if decided is not None:
+            meta["decided_at"] = decided.isoformat()
+            meta["published_at"] = decided.isoformat()
         if vec is None:
             meta["excluded"] = True
         example = {"label": int(kind == "editor_approved"), "source_kind": kind, "hook_text": hook,
@@ -949,6 +956,16 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
         await _upsert_example(project_id, example, vec)
         if vec is not None:
             editor_count += 1
+    await db.execute(
+        "UPDATE editorial_examples e SET meta = jsonb_set(COALESCE(e.meta, '{}'::jsonb), '{decided_at}', "
+        "to_jsonb(COALESCE((SELECT COALESCE(MAX(p.sent_at), d.updated_at, d.created_at) FROM drafts d "
+        "LEFT JOIN publications p ON p.draft_id = d.id AND p.status = 'sent' "
+        "WHERE d.id = NULLIF(e.meta->>'draft_id', '')::bigint GROUP BY d.id, d.updated_at, d.created_at), "
+        "NULLIF(e.meta->>'published_at', '')::timestamptz, e.created_at)::text)) "
+        "WHERE e.project_id = %s AND e.source_kind IN ('editor_approved', 'editor_rejected') "
+        "AND COALESCE(e.meta->>'decided_at', '') = ''",
+        (project_id,),
+    )
     auto_count = 0
     if include_auto_published:
         auto_rows = await db.fetchall(
