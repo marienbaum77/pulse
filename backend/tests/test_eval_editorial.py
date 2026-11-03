@@ -140,3 +140,58 @@ def test_blind_labeling_export_hides_scores_and_labeled_test_has_no_leakage(tmp_
     assert report["n_test"] == 30
     assert report["n_train"] == 40
     assert report["methods"]["llm"]["roc_auc"] >= 0.0
+
+
+def test_baselines_mode_evaluates_only_dev_and_respects_event_groups(tmp_path):
+    from scripts import eval_editorial_model as ev_mod
+
+    dataset_csv = tmp_path / "labeled_splits.csv"
+    rows = []
+    # 36 строк в dev (с парными event_group) и 14 строк в test
+    for i in range(50):
+        split = "dev" if i < 36 else "test"
+        label = 1 if (i % 3 == 0) else 0
+        evt = f"evt_{i // 2}" if i < 36 else f"evt_test_{i}"
+        rows.append({
+            "cluster_id": str(500 + i),
+            "published_at": f"2026-10-{(i // 2) + 1:02d}T{(i % 2) * 6:02d}:00:00+00:00",
+            "source_count": str(1 + (3 if label else 0)),
+            "title": f"Тестовый сюжет {i}",
+            "summary": f"Описание {i}",
+            "label": str(label),
+            "label_2": "",
+            "notes": "",
+            "split": split,
+            "event_group": evt,
+            "nws_score": f"{0.75 if label else 0.35:.2f}",
+            "llm_score": f"{8.5 if label else 2.0:.1f}",
+            "topic": "ИИ и разработка",
+        })
+    folds = ev_mod.expanding_group_splits([r for r in rows if r["split"] == "dev"], n_splits=4)
+    assert len(folds) == 4
+    for fold in folds:
+        assert not (fold["train_groups"] & fold["val_groups"])
+
+    fieldnames = list(rows[0].keys())
+    with dataset_csv.open("w", encoding="utf-8", newline="") as fh:
+        import csv
+        writer = csv.DictWriter(fh, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    out_dir = tmp_path / "baselines_out"
+    res = run_script([
+        str(SCRIPT), "--baselines", "--data", str(dataset_csv),
+        "--provider", "stub", "--out", str(out_dir), "--no-figures",
+    ])
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = json.loads((out_dir / "baselines_dev.json").read_text(encoding="utf-8"))
+    assert report["n_dev"] == 36
+    assert "test не использовался" in report["evaluation_type"]
+    for method in ("topic", "nws", "llm"):
+        m_full = report["methods_dev_full"][method]
+        assert m_full["coverage_count"] == 36
+        assert len(m_full["ci95"]["roc_auc"]) == 2
+        assert len(m_full["ci95"]["pr_auc"]) == 2
+    assert report["methods_dev_full"]["llm"]["roc_auc"] > 0.9
+

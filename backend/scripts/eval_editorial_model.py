@@ -69,6 +69,9 @@ def read_rows(path: str) -> list[dict]:
         kind = str(row.get("source_kind") or default_kind)
         if kind not in SOURCE_KINDS:
             raise ValueError(f"Строка {number}: неизвестный source_kind {kind!r}")
+        cid_raw = row.get("cluster_id")
+        cid = int(cid_raw) if str(cid_raw or "").strip().isdigit() else cid_raw
+        pub_at = str(row.get("published_at") or row.get("created_at") or "").strip()
         rows.append({
             **row,
             "title": str(row["title"]).strip(),
@@ -79,12 +82,92 @@ def read_rows(path: str) -> list[dict]:
             "recent_items": max(0, int(_number(row, "recent_items", 0))),
             "topic_fit": min(1.0, max(0.0, _number(row, "topic_fit", 0.5))),
             "sample_weight": max(0.01, _number(row, "sample_weight", 1)),
-            "created_at": str(row.get("created_at") or ""),
-            "cluster_id": row.get("cluster_id"),
+            "created_at": str(row.get("created_at") or pub_at),
+            "published_at": pub_at,
+            "cluster_id": cid,
+            "split": str(row.get("split") or "").strip(),
+            "event_group": str(row.get("event_group") or "").strip(),
         })
     if len(rows) < 20:
         raise ValueError("Для разбиения нужно не менее 20 размеченных строк")
     return rows
+
+
+def expanding_group_splits(rows: list[dict], n_splits: int = 5) -> list[dict]:
+    """Расширяющееся временное окно с группировкой по event_group (без пересечения связанных сюжетов)."""
+    groups: dict[str, list[int]] = defaultdict(list)
+    for idx, row in enumerate(rows):
+        gkey = str(row.get("event_group") or row.get("group_id") or row.get("cluster_id") or f"row:{idx}")
+        groups[gkey].append(idx)
+
+    def _group_sort_key(item: tuple[str, list[int]]) -> tuple[str, float, int]:
+        _, indices = item
+        ts = min((str(rows[i].get("published_at") or rows[i].get("created_at") or "") for i in indices), default="")
+        neg_hours = max((-float(rows[i].get("hours_ago") or 0.0) for i in indices), default=0.0)
+        return (ts, neg_hours, min(indices))
+
+    ordered_groups = sorted(groups.items(), key=_group_sort_key)
+    total_groups = len(ordered_groups)
+    actual_splits = min(max(2, n_splits), max(2, total_groups // 4))
+    block_size = max(1, total_groups // (actual_splits + 1))
+    warmup_groups = total_groups - actual_splits * block_size
+    folds = []
+    for k in range(actual_splits):
+        cut_start = warmup_groups + k * block_size
+        cut_end = cut_start + block_size if k < actual_splits - 1 else total_groups
+        train_grp = ordered_groups[:cut_start]
+        val_grp = ordered_groups[cut_start:cut_end]
+        train_ids = [i for _, g_ids in train_grp for i in g_ids]
+        val_ids = [i for _, g_ids in val_grp for i in g_ids]
+        train_gkeys = {g for g, _ in train_grp}
+        val_gkeys = {g for g, _ in val_grp}
+        assert not (train_gkeys & val_gkeys), "Пересечение event_group между train и val запрещено"
+        folds.append({
+            "fold": k + 1,
+            "train_indices": train_ids,
+            "val_indices": val_ids,
+            "train_groups": train_gkeys,
+            "val_groups": val_gkeys,
+        })
+    return folds
+
+
+async def enrich_rows_from_db(rows: list[dict], project_id: int = 1) -> tuple[str, str, np.ndarray | None]:
+    """Подгружает реальные clusters.score (NWS), clusters.interest (LLM) и тему проекта из БД, если она доступна."""
+    cids = [int(r["cluster_id"]) for r in rows if isinstance(r.get("cluster_id"), int)]
+    if not cids:
+        return "", "", None
+    try:
+        from app import db
+
+        await db.open_pool()
+        try:
+            proj = await db.fetchone(
+                "SELECT topic, interest_criteria, topic_embedding FROM projects WHERE id = %s",
+                (project_id,),
+            )
+            db_rows = await db.fetchall(
+                "SELECT id, score, interest, interest_model FROM clusters WHERE id = ANY(%s)",
+                (cids,),
+            )
+        finally:
+            await db.close_pool()
+    except Exception:
+        return "", "", None
+    by_id = {int(r["id"]): r for r in db_rows}
+    for row in rows:
+        cid = row.get("cluster_id")
+        if isinstance(cid, int) and cid in by_id:
+            db_row = by_id[cid]
+            if db_row["score"] is not None and row.get("nws_score") in {None, ""}:
+                row["nws_score"] = float(db_row["score"])
+            if db_row["interest"] is not None and row.get("llm_score") in {None, ""}:
+                row["llm_score"] = float(db_row["interest"])
+                row["interest_model"] = str(db_row["interest_model"] or "llm")
+    if not proj:
+        return "", "", None
+    topic_emb = np.asarray(proj["topic_embedding"], dtype=np.float32) if proj["topic_embedding"] is not None else None
+    return str(proj["topic"] or ""), str(proj["interest_criteria"] or ""), topic_emb
 
 
 def synthetic_data(seed: int) -> tuple[list[dict], np.ndarray, np.ndarray]:
@@ -175,13 +258,17 @@ def model_scores(state: dict, bank: dict, rows: list[dict], vectors: np.ndarray,
 def nws_scores(rows: list[dict]) -> np.ndarray:
     values = []
     for row in rows:
+        if row.get("nws_score") not in {None, ""}:
+            raw = float(row["nws_score"])
+            values.append(10.0 * raw if raw <= 1.0 else raw)
+            continue
         features = {
             "coverage": scoring.coverage(int(row["source_count"])), "authority": 0.5,
             "freshness": scoring.freshness(float(row["hours_ago"]), 12), "velocity": scoring.velocity(int(row["recent_items"])),
             "topic_fit": float(row["topic_fit"]),
         }
         values.append(10 * scoring.nws(features, {})[0])
-    return np.asarray(values)
+    return np.asarray(values, dtype=float)
 
 
 def topic_scores(vectors: np.ndarray, topic: np.ndarray) -> np.ndarray:
@@ -436,7 +523,149 @@ def print_table(methods: dict) -> None:
               f"{values['fpr_at_8']:>8.3f} {values['fpr_same_coverage']:>11.3f}")
 
 
+def print_baselines_table(methods: dict, positive_rate: float, n_eval: int, n_dev: int) -> None:
+    print(f"Оценка кросс-валидацией по расширяющемуся окну на dev (n_dev={n_dev}, n_val_oof={n_eval}, доля позитивов={positive_rate:.4f}):")
+    print(f"{'Метод':<24} {'ROC-AUC (95% ДИ)':<24} {'PR-AUC (95% ДИ)':<24} {'P@5':>7} {'P@10':>7} {'Покрытие':>10}")
+    for name in ("topic", "nws", "llm"):
+        values = methods.get(name) or {}
+        if values.get("status") == "н/д":
+            print(f"{METHOD_LABELS[name]:<24} {'н/д':<24}")
+            continue
+        roc_ci = values["ci95"]["roc_auc"]
+        pr_ci = values["ci95"]["pr_auc"]
+        roc_str = f"{values['roc_auc']:.3f} [{roc_ci[0]:.3f}..{roc_ci[1]:.3f}]"
+        pr_str = f"{values['pr_auc']:.3f} [{pr_ci[0]:.3f}..{pr_ci[1]:.3f}]"
+        cov = f"{values.get('coverage_count', n_eval)}/{values.get('total_count', n_eval)}"
+        print(f"{METHOD_LABELS[name]:<24} {roc_str:<24} {pr_str:<24} "
+              f"{values['precision_at_5']:>7.3f} {values['precision_at_10']:>7.3f} {cov:>10}")
+
+
+async def run_baselines(args: argparse.Namespace) -> None:
+    """Шаг 1: оценка трёх бейзлайнов (topic, NWS, LLM) только на dev с расширяющимся окном по event_group."""
+    if args.synthetic:
+        all_rows, all_vectors, topic_vec = synthetic_data(args.seed)
+        for idx, r in enumerate(all_rows):
+            r["split"] = "dev" if idx < int(len(all_rows) * 0.7) else "test"
+            r["event_group"] = str(r.get("group_id") or f"grp:{idx // 2}")
+        db_topic = db_criteria = "синтетическая тема"
+    else:
+        all_rows = read_rows(args.data)
+        db_topic, db_criteria, db_topic_vec = await enrich_rows_from_db(all_rows, args.project_id)
+        topic_text = args.topic or db_topic or next((str(row.get("topic") or "") for row in all_rows if row.get("topic")), "")
+        if not topic_text and db_topic_vec is None:
+            raise ValueError("Для topic baseline укажите --topic, поле topic в данных или доступ к БД проекта")
+        criteria_text = db_criteria or next((str(row.get("interest_criteria") or "") for row in all_rows if row.get("interest_criteria")), "")
+        all_vectors, emb_topic, _ = await embed_real(all_rows, topic_text or "новости", criteria_text or topic_text or "новости", args.provider)
+        topic_vec = db_topic_vec if db_topic_vec is not None and db_topic_vec.shape == emb_topic.shape else emb_topic
+
+    has_splits = any(r.get("split") in {"dev", "test"} for r in all_rows)
+    if has_splits:
+        dev_mask = [r.get("split") == "dev" for r in all_rows]
+        test_cids = {r["cluster_id"] for r in all_rows if r.get("split") == "test" and r.get("cluster_id") is not None}
+    else:
+        dev_mask = [True] * len(all_rows)
+        test_cids = set()
+
+    dev_indices = [i for i, keep in enumerate(dev_mask) if keep]
+    dev_rows = [all_rows[i] for i in dev_indices]
+    dev_vectors = all_vectors[dev_indices]
+    assert not ({r["cluster_id"] for r in dev_rows if r.get("cluster_id") is not None} & test_cids), "Утечка cluster_id между dev и test"
+    if len(dev_rows) < 20:
+        raise ValueError("В выборке dev должно быть не менее 20 строк")
+
+    folds = expanding_group_splits(dev_rows, n_splits=5)
+    oof_indices = [i for fold in folds for i in fold["val_indices"]]
+    y_dev = np.asarray([r["label"] for r in dev_rows], dtype=int)
+    y_oof = y_dev[oof_indices]
+
+    raw_scores: dict[str, np.ndarray] = {
+        "topic": topic_scores(dev_vectors, topic_vec),
+        "nws": nws_scores(dev_rows),
+    }
+    if args.llm_scores:
+        llm_all = load_llm_scores(args.llm_scores, all_rows)
+        for idx, d_idx in enumerate(dev_indices):
+            dev_rows[idx]["llm_score"] = float(llm_all[d_idx])
+    elif args.run_llm:
+        llm_dev = await run_llm(dev_rows, db_topic or "новости", db_criteria or "новости", args.provider)
+        for idx, val in enumerate(llm_dev):
+            dev_rows[idx]["llm_score"] = float(val)
+
+    llm_present = [i for i, r in enumerate(dev_rows) if r.get("llm_score") not in {None, ""}]
+    if llm_present:
+        raw_scores["llm"] = np.asarray(
+            [float(r["llm_score"]) if r.get("llm_score") not in {None, ""} else np.nan for r in dev_rows],
+            dtype=float,
+        )
+
+    methods_oof: dict[str, dict] = {}
+    methods_full: dict[str, dict] = {}
+    for offset, name in enumerate(("topic", "nws", "llm")):
+        if name not in raw_scores:
+            methods_oof[name] = {"status": "н/д", "reason": "Нет реальных LLM-оценок"}
+            methods_full[name] = {"status": "н/д", "reason": "Нет реальных LLM-оценок"}
+            continue
+        vec = raw_scores[name]
+        valid_full = [i for i in range(len(dev_rows)) if not np.isnan(vec[i])]
+        valid_oof = [i for i in oof_indices if not np.isnan(vec[i])]
+        if len(valid_oof) < 10 or len(np.unique(y_dev[valid_oof])) < 2:
+            methods_oof[name] = {"status": "н/д", "reason": "Недостаточно покрытых примеров на dev"}
+            continue
+
+        oof_res, _ = evaluate_with_bootstrap(y_dev[valid_oof], vec[valid_oof], 8.0, args.seed + 100 + offset)
+        fold_rocs, fold_prs = [], []
+        for fold in folds:
+            f_idx = [i for i in fold["val_indices"] if not np.isnan(vec[i])]
+            if f_idx and len(np.unique(y_dev[f_idx])) == 2:
+                fold_rocs.append(roc_auc(y_dev[f_idx], vec[f_idx]))
+                fold_prs.append(average_precision(y_dev[f_idx], vec[f_idx]))
+        oof_res["fold_mean_roc_auc"] = float(np.mean(fold_rocs)) if fold_rocs else None
+        oof_res["fold_mean_pr_auc"] = float(np.mean(fold_prs)) if fold_prs else None
+        oof_res["coverage_count"] = len(valid_oof)
+        oof_res["total_count"] = len(oof_indices)
+        oof_res["coverage_ratio"] = round(len(valid_oof) / max(1, len(oof_indices)), 4)
+        oof_res["positive_rate"] = round(float(y_dev[valid_oof].mean()), 4)
+        methods_oof[name] = oof_res
+
+        full_res, _ = evaluate_with_bootstrap(y_dev[valid_full], vec[valid_full], 8.0, args.seed + 200 + offset)
+        full_res["coverage_count"] = len(valid_full)
+        full_res["total_count"] = len(dev_rows)
+        full_res["coverage_ratio"] = round(len(valid_full) / max(1, len(dev_rows)), 4)
+        full_res["positive_rate"] = round(float(y_dev[valid_full].mean()), 4)
+        methods_full[name] = full_res
+
+    report = {
+        "evaluation_type": "оценка кросс-валидацией по расширяющемуся окну (только dev, test не использовался)",
+        "parameters": {
+            "data": args.data,
+            "synthetic": args.synthetic,
+            "seed": args.seed,
+            "bootstrap_rounds": BOOTSTRAP_ROUNDS,
+            "n_splits": len(folds),
+            "split": "expanding temporal window on dev grouped by event_group; test strictly excluded",
+        },
+        "n_dev": len(dev_rows),
+        "n_dev_positives": int(y_dev.sum()),
+        "dev_positive_rate": round(float(y_dev.mean()), 4),
+        "n_oof": len(oof_indices),
+        "n_oof_positives": int(y_oof.sum()),
+        "oof_positive_rate": round(float(y_oof.mean()), 4),
+        "methods": methods_oof,
+        "methods_dev_full": methods_full,
+    }
+    args.out.mkdir(parents=True, exist_ok=True)
+    out_file = args.out / "baselines_dev.json"
+    out_file.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print_baselines_table(methods_oof, float(y_oof.mean()), len(oof_indices), len(dev_rows))
+    print(f"\nПо всей выборке dev (n={len(dev_rows)}, позитивов={int(y_dev.sum())}, доля={y_dev.mean():.4f}):")
+    print_baselines_table(methods_full, float(y_dev.mean()), len(dev_rows), len(dev_rows))
+    print(f"Метрики бейзлайнов на dev сохранены: {out_file}")
+
+
 async def run(args: argparse.Namespace) -> None:
+    if getattr(args, "baselines", False):
+        await run_baselines(args)
+        return
     if not 0.05 <= args.test_frac <= 0.5:
         raise ValueError("--test-frac должен быть от 0.05 до 0.5")
     if args.synthetic:
@@ -567,9 +796,11 @@ async def run(args: argparse.Namespace) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    source = parser.add_mutually_exclusive_group(required=True)
+    source = parser.add_mutually_exclusive_group(required=False)
     source.add_argument("--data", help="CSV/JSONL с title, label, source_kind и признаками; «-» для stdin")
     source.add_argument("--synthetic", action="store_true", help="детерминированный демонстрационный набор")
+    parser.add_argument("--baselines", action="store_true", help="Шаг 1: оценка бейзлайнов (topic, NWS, LLM) только на dev")
+    parser.add_argument("--project-id", type=int, default=1, help="ID проекта в БД для подгрузки темы и оценок")
     parser.add_argument("--test-frac", type=float, default=0.2)
     parser.add_argument("--labeled-test", type=Path, help="размеченный вручную тестовый JSONL/CSV (обучение только на более ранних данных)")
     parser.add_argument("--seed", type=int, default=42)
@@ -582,6 +813,12 @@ def main() -> None:
     parser.add_argument("--topic", help="тема проекта, если её нет в данных")
     parser.add_argument("--no-figures", action="store_true", help="не строить PNG и не импортировать matplotlib")
     args = parser.parse_args()
+    if not args.data and not args.synthetic:
+        default_csv = Path("sample_data/labeling_project1_labeled.csv")
+        if args.baselines and default_csv.is_file():
+            args.data = str(default_csv)
+        else:
+            parser.error("Укажите --data или --synthetic")
     try:
         asyncio.run(run(args))
     except (ValueError, OSError, json.JSONDecodeError) as exc:
