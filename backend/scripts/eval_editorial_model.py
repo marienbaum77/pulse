@@ -27,9 +27,10 @@ from app.pipeline import interest, scoring  # noqa: E402
 
 BOOTSTRAP_ROUNDS = 1000
 LATENCY_RUNS = 1000
-CASE_NAMES = ("Gemini 4 Carbon", "Qwen 4.8", "my-list", "ai-bro", "OpenClaw")
+CASE_NAMES = ("Gemini 4", "Canva", "Opera", "Qwen 4.8", "my-list", "ai-bro", "OpenClaw")
 SOURCE_KINDS = {
-    "reference_channel", "reference_ad", "reference_weak", "editor_approved", "editor_rejected", "stream_unlabeled",
+    "reference_channel", "reference_ad", "reference_weak", "editor_approved", "editor_rejected",
+    "stream_unlabeled", "auto_published",
 }
 METHOD_LABELS = {
     "proposed": "Предложенная модель", "anchor": "Без anchor", "knn": "Без kNN", "taste_only": "Только этап A",
@@ -442,9 +443,22 @@ async def run(args: argparse.Namespace) -> None:
         rows, vectors, topic = synthetic_data(args.seed)
         criteria = topic.copy()
         topic_text = criteria_text = "синтетическая тема"
+        labeled_test_count = 0
         print(DEMO_WARNING)
     else:
         rows = read_rows(args.data)
+        labeled_rows = read_rows(str(args.labeled_test)) if args.labeled_test else []
+        labeled_test_count = len(labeled_rows)
+        if labeled_rows:
+            test_cids = {r["cluster_id"] for r in labeled_rows if r.get("cluster_id") is not None}
+            test_titles = {r["title"].casefold() for r in labeled_rows}
+            newest_test_hours = max(float(r["hours_ago"]) for r in labeled_rows)
+            rows = [
+                r for r in rows
+                if (r.get("cluster_id") is None or r["cluster_id"] not in test_cids)
+                and r["title"].casefold() not in test_titles
+                and (r["source_kind"].startswith("reference_") or float(r["hours_ago"]) >= newest_test_hours)
+            ] + labeled_rows
         topic_text = args.topic or next((str(row.get("topic") or "") for row in rows if row.get("topic")), "")
         if not topic_text:
             raise ValueError("Для topic baseline укажите --topic или поле topic в данных")
@@ -452,16 +466,23 @@ async def run(args: argparse.Namespace) -> None:
         vectors, topic, criteria = await embed_real(rows, topic_text, criteria_text or topic_text, args.provider)
     features = [feature_row(row, vectors[i], criteria) for i, row in enumerate(rows)]
     case_indices = {i for i, row in enumerate(rows) if any(name.casefold() in row["title"].casefold() for name in CASE_NAMES)}
-    metric_indices = [i for i in range(len(rows)) if i not in case_indices and rows[i]["source_kind"] != "stream_unlabeled"]
-    metric_rows = [rows[i] for i in metric_indices]
-    if len(metric_rows) < 20:
-        raise ValueError("После исключения PU-примеров и иллюстративных кейсов осталось менее 20 строк")
-    train_local, test_local = grouped_temporal_split(metric_rows, args.test_frac)
-    train_ids = [metric_indices[i] for i in train_local]
-    test_ids = [metric_indices[i] for i in test_local]
-    oldest_train = min(rows[i]["hours_ago"] for i in train_ids)
-    train_ids += [i for i in range(len(rows)) if i not in case_indices and rows[i]["source_kind"] == "stream_unlabeled"
-                  and rows[i]["hours_ago"] >= oldest_train]
+    if labeled_test_count:
+        split_at = len(rows) - labeled_test_count
+        train_ids = [i for i in range(split_at) if i not in case_indices]
+        test_ids = [i for i in range(split_at, len(rows)) if i not in case_indices]
+        if len(test_ids) < 20:
+            raise ValueError("В размеченном тестовом наборе после фильтра кейсов должно быть не менее 20 строк")
+    else:
+        metric_indices = [i for i in range(len(rows)) if i not in case_indices and rows[i]["source_kind"] not in {"stream_unlabeled", "auto_published"}]
+        metric_rows = [rows[i] for i in metric_indices]
+        if len(metric_rows) < 20:
+            raise ValueError("После исключения PU-примеров и иллюстративных кейсов осталось менее 20 строк")
+        train_local, test_local = grouped_temporal_split(metric_rows, args.test_frac)
+        train_ids = [metric_indices[i] for i in train_local]
+        test_ids = [metric_indices[i] for i in test_local]
+        oldest_train = min(rows[i]["hours_ago"] for i in train_ids)
+        train_ids += [i for i in range(len(rows)) if i not in case_indices and rows[i]["source_kind"] in {"stream_unlabeled", "auto_published"}
+                      and rows[i]["hours_ago"] >= oldest_train]
     train_rows = [rows[i] for i in train_ids]
     test_rows = [rows[i] for i in test_ids]
     train_vectors, test_vectors = vectors[train_ids], vectors[test_ids]
@@ -500,6 +521,14 @@ async def run(args: argparse.Namespace) -> None:
         llm_scores = load_llm_scores(args.llm_scores, rows)
     elif args.run_llm:
         llm_scores = await run_llm(rows, topic_text, criteria_text or topic_text, args.provider)
+    elif all(rows[i].get("llm_score") not in {None, ""} for i in test_ids):
+        llm_test = np.asarray([float(rows[i]["llm_score"]) for i in test_ids], dtype=float)
+        llm_train = np.asarray(
+            [float(rows[i]["llm_score"]) if rows[i].get("llm_score") not in {None, ""} else float(np.median(llm_test)) for i in train_ids],
+            dtype=float,
+        )
+        baseline_train["llm"] = llm_train
+        baseline_test["llm"] = llm_test
     if llm_scores is not None:
         baseline_train["llm"] = llm_scores[train_ids]
         baseline_test["llm"] = llm_scores[test_ids]
@@ -542,6 +571,7 @@ def main() -> None:
     source.add_argument("--data", help="CSV/JSONL с title, label, source_kind и признаками; «-» для stdin")
     source.add_argument("--synthetic", action="store_true", help="детерминированный демонстрационный набор")
     parser.add_argument("--test-frac", type=float, default=0.2)
+    parser.add_argument("--labeled-test", type=Path, help="размеченный вручную тестовый JSONL/CSV (обучение только на более ранних данных)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("docs/thesis_figures"))
     parser.add_argument("--ablate", nargs="*", choices=["anchor", "knn", "taste_only"], default=[])

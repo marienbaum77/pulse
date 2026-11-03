@@ -51,3 +51,92 @@ runpy.run_path(script, run_name="__main__")
     assert "pip install -r backend/requirements-dev.txt" in result.stdout
     assert "PR-AUC" in result.stdout
     assert (tmp_path / "metrics.json").is_file()
+
+
+def test_blind_labeling_export_hides_scores_and_labeled_test_has_no_leakage(tmp_path):
+    from scripts import export_editorial_labeling as labeling
+
+    label_script = ROOT / "backend" / "scripts" / "export_editorial_labeling.py"
+    clusters = [
+        {
+            "cluster_id": 100 + i,
+            "title": f"Сюжет для разметки {i}",
+            "published_at": f"2026-10-{(i % 28) + 1:02d}T12:00:00+00:00",
+            "created_at": f"2026-10-{(i % 28) + 1:02d}T12:00:00+00:00",
+            "hours_ago": float(100 - i),
+            "source_count": 1 + (i % 4),
+            "recent_items": i % 3,
+            "topic_fit": 0.4 + 0.5 * (i % 2),
+            "llm_score": 2.0 + 7.0 * (i % 2),
+            "summary": f"Краткое описание {i}",
+            "topic": "ИИ и разработка",
+            "interest_criteria": "Инструменты и релизы",
+        }
+        for i in range(60)
+    ]
+    sampled = labeling.stratified_sample(clusters, count=30, seed=7)
+    assert len(sampled) == 30
+    blind, sidecar = labeling.split_blind_and_sidecar(sampled)
+    blind_csv = tmp_path / "blind.csv"
+    sidecar_jsonl = tmp_path / "sidecar.jsonl"
+    labeling.write_blind(blind, blind_csv)
+    sidecar_jsonl.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in sidecar), encoding="utf-8")
+    csv_text = blind_csv.read_text(encoding="utf-8-sig")
+    for forbidden in ("llm_score", "interest", "topic_fit", "nws"):
+        assert forbidden not in csv_text
+
+    for idx, row in enumerate(blind):
+        row["label"] = str(idx % 2)
+        row["label_2"] = str(idx % 2 if idx < 25 else 1 - (idx % 2))
+    labeling.write_blind(blind, blind_csv)
+    merged_out = tmp_path / "labeled_test.jsonl"
+    res = run_script([
+        str(label_script), "--import-labels", str(blind_csv),
+        "--sidecar", str(sidecar_jsonl), "--out", str(merged_out),
+    ])
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "Cohen's kappa" in res.stdout
+    assert 0.5 < labeling.cohen_kappa([int(r["label"]) for r in blind], [int(r["label_2"]) for r in blind]) < 1.0
+
+    train_jsonl = tmp_path / "train.jsonl"
+    train_rows = [
+        {
+            "title": f"Ранний обучающий сюжет {i}",
+            "label": i % 2,
+            "source_kind": "editor_approved" if i % 2 else "editor_rejected",
+            "hours_ago": float(300 - i),
+            "source_count": 2,
+            "recent_items": 1,
+            "topic_fit": 0.6,
+            "cluster_id": 1000 + i,
+            "created_at": "2026-09-01T00:00:00+00:00",
+            "topic": "ИИ и разработка",
+            "interest_criteria": "Инструменты и релизы",
+        }
+        for i in range(40)
+    ] + [
+        {
+            "title": sampled[0]["title"],
+            "label": 1,
+            "source_kind": "editor_approved",
+            "hours_ago": 10.0,
+            "source_count": 2,
+            "recent_items": 1,
+            "topic_fit": 0.6,
+            "cluster_id": sampled[0]["cluster_id"],
+            "created_at": "2026-10-30T00:00:00+00:00",
+            "topic": "ИИ и разработка",
+            "interest_criteria": "Инструменты и релизы",
+        }
+    ]
+    train_jsonl.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in train_rows), encoding="utf-8")
+    eval_out = tmp_path / "eval_labeled"
+    eval_res = run_script([
+        str(SCRIPT), "--data", str(train_jsonl), "--labeled-test", str(merged_out),
+        "--provider", "stub", "--out", str(eval_out), "--no-figures",
+    ])
+    assert eval_res.returncode == 0, eval_res.stdout + eval_res.stderr
+    report = json.loads((eval_out / "metrics.json").read_text(encoding="utf-8"))
+    assert report["n_test"] == 30
+    assert report["n_train"] == 40
+    assert report["methods"]["llm"]["roc_auc"] >= 0.0
