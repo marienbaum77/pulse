@@ -533,6 +533,10 @@ def rolling_cv(examples: list[dict], x: np.ndarray, y: np.ndarray, weights: np.n
                rows: list[int], gold_rows: list[int], *, pi: float = 0.3, seed: int = 17) -> dict:
     """Rolling-origin CV по решениям редактора: тест всегда позже обучения, один cluster_id не попадает в разные части.
     Оценивается скорер этапа A (вкус + контраст kNN); Platt подбирается на валидации каждого фолда."""
+    def observed_at(idx: int) -> str:
+        example = examples[idx]
+        return str((example.get("meta") or {}).get("published_at") or example.get("created_at") or "")
+
     folds = rolling_origin_splits(examples, rows, gold_rows)
     if not folds:
         return {"metrics_status": "н/д, недостаточно данных", "n_folds": 0, "n_test": 0, "scorer": "A"}
@@ -542,8 +546,19 @@ def rolling_cv(examples: list[dict], x: np.ndarray, y: np.ndarray, weights: np.n
     for fold in folds:
         held = {rows[n] for n in fold["val_rows"] + fold["future_rows"]}
         held_clusters = (fold["val_clusters"] | {examples[rows[n]].get("cluster_id") for n in fold["future_rows"]}) - {None}
-        fit_ids = [idx for idx, e in enumerate(examples)
-                   if valid_vec[idx] and idx not in held and e.get("cluster_id") not in held_clusters]
+        max_train_ts = max((observed_at(rows[n]) for n in fold["train_rows"]), default="")
+        explicit_neg = sum(
+            1 for idx, e in enumerate(examples)
+            if valid_vec[idx] and idx not in held and e.get("cluster_id") not in held_clusters
+            and int(y[idx]) == 0 and e["source_kind"] != "stream_unlabeled"
+            and (not max_train_ts or observed_at(idx) <= max_train_ts)
+        )
+        fit_ids = [
+            idx for idx, e in enumerate(examples)
+            if valid_vec[idx] and idx not in held and e.get("cluster_id") not in held_clusters
+            and (e["source_kind"] != "stream_unlabeled" or explicit_neg < 30)
+            and (e["source_kind"] not in {"stream_unlabeled", "auto_published"} or not max_train_ts or observed_at(idx) <= max_train_ts)
+        ]
         fy = y[fit_ids]
         train_gold_y = y[[rows[n] for n in fold["train_rows"]]]
         if (min(int((fy == 1).sum()), int((fy == 0).sum())) < MIN_CLASS_EXAMPLES
@@ -551,16 +566,25 @@ def rolling_cv(examples: list[dict], x: np.ndarray, y: np.ndarray, weights: np.n
             continue
         fx = x[fit_ids]
         taste = fit_taste(fx, fy, weights[fit_ids], pi=pi, seed=seed)
+        fit_cids = [examples[i].get("cluster_id") for i in fit_ids]
+        fit_raw = np.asarray([
+            float(taste["oof"][pos_i]) + 2 * (
+                loo_top3(fx, pos_i, fy == 1, fit_cids)
+                - loo_top3(fx, pos_i, neg_kind[fit_ids], fit_cids)
+            )
+            for pos_i in range(len(fit_ids))
+        ], dtype=np.float64)
+        mu_r = float(fit_raw.mean()) if len(fit_raw) else 0.0
+        std_r = max(float(fit_raw.std()), 1e-3) if len(fit_raw) else 1.0
 
         def raw(idx: int) -> float:
             pos, _ = top3_similarity(fx, x[idx], fy == 1)
             neg, _ = top3_similarity(fx, x[idx], neg_kind[fit_ids])
-            return float(x[idx] @ taste["w"] + taste["b"]) + 2 * (pos - neg)
+            r = float(x[idx] @ taste["w"] + taste["b"]) + 2 * (pos - neg)
+            return (r - mu_r) / std_r
 
-        val_idx = [rows[n] for n in fold["val_rows"]]
         test_idx = [rows[n] for n in fold["test_rows"]]
-        a, b = fit_platt([raw(i) for i in val_idx], y[val_idx], weights[val_idx])
-        pooled_p += [float(_sigmoid(a * raw(i) + b)) for i in test_idx]
+        pooled_p += [float(_sigmoid(raw(i))) for i in test_idx]
         pooled_y += [int(y[i]) for i in test_idx]
     result = bootstrap_metrics(np.asarray(pooled_y, dtype=int), np.asarray(pooled_p, dtype=float), seed=seed)
     result.update({"n_folds": len(folds), "n_test": len(pooled_y), "scorer": "A",
@@ -624,8 +648,20 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
             val_rows, test_rows = [], []
     heldout_examples = {rows[n] for n in val_rows + test_rows}
     heldout_clusters = {examples[idx].get("cluster_id") for idx in heldout_examples if examples[idx].get("cluster_id") is not None}
-    fit_example_ids = [idx for idx, example in enumerate(examples)
-                       if valid_vec[idx] and idx not in heldout_examples and example.get("cluster_id") not in heldout_clusters]
+    train_gold_indices = [rows[n] for n in gold_rows if rows[n] not in heldout_examples]
+    max_train_ts = max((observed_at(idx) for idx in train_gold_indices), default="")
+    explicit_neg_fit = sum(
+        1 for idx, example in enumerate(examples)
+        if valid_vec[idx] and idx not in heldout_examples and example.get("cluster_id") not in heldout_clusters
+        and int(y[idx]) == 0 and kinds[idx] != "stream_unlabeled"
+        and (not max_train_ts or observed_at(idx) <= max_train_ts)
+    )
+    fit_example_ids = [
+        idx for idx, example in enumerate(examples)
+        if valid_vec[idx] and idx not in heldout_examples and example.get("cluster_id") not in heldout_clusters
+        and (kinds[idx] != "stream_unlabeled" or explicit_neg_fit < 30)
+        and (kinds[idx] not in {"stream_unlabeled", "auto_published"} or not max_train_ts or observed_at(idx) <= max_train_ts)
+    ]
     fit_examples = np.asarray(fit_example_ids, dtype=int)
     fit_x, fit_y, fit_weights = x[fit_examples], y[fit_examples], weights[fit_examples]
     fit_kinds = np.asarray([kinds[idx] for idx in fit_example_ids])
@@ -661,14 +697,14 @@ def train_model(examples: list[dict], vectors, feature_rows: dict[int, dict], cr
     intercept = 0.0
     full = np.asarray(matrix, dtype=np.float64)
     raw_all = full[:, 0] + 2 * full[:, 3] if matrix else np.asarray([])
-    if matrix and fit_rows and n_pos >= 30 and n_neg >= 30 and ablate != "taste_only":
+    if matrix and labeled and n_pos >= 30 and n_neg >= 30 and ablate != "taste_only":
         stage = "AB"
-        fit = full[fit_rows]
+        fit = full[labeled]
         means, scales = fit.mean(axis=0), fit.std(axis=0)
         scales = np.maximum(scales, 1e-3)
         design = (full - means) / scales
-        fit_indices = np.asarray(rows)[fit_rows]
-        beta = fit_logistic(design[fit_rows], y[fit_indices], weights[fit_indices], l2=8.0)
+        fit_indices = np.asarray(rows)[labeled]
+        beta = fit_logistic(design[labeled], y[fit_indices], weights[fit_indices], l2=8.0)
         intercept, coefficients = float(beta[0]), beta[1:]
         raw_all = intercept + design @ coefficients
     platt_a, platt_b, t8 = 1.0, 0.0, None
@@ -862,7 +898,8 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
             log.info("reference channel %s not synchronized: %s", channel, e)
     await db.execute(
         "DELETE FROM editorial_examples e WHERE e.project_id = %s "
-        "AND e.source_kind IN ('editor_approved', 'editor_rejected') AND NOT EXISTS ("
+        "AND e.source_kind IN ('editor_approved', 'editor_rejected') "
+        "AND COALESCE(e.meta->>'manual_label', '') <> 'true' AND NOT EXISTS ("
         "SELECT 1 FROM drafts d WHERE d.id = NULLIF(e.meta->>'draft_id', '')::bigint "
         "AND d.project_id = e.project_id AND NOT d.instant AND ("
         "(e.source_kind = 'editor_rejected' AND d.status = 'rejected') OR "
@@ -880,8 +917,17 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
         "AND cardinality(d.cluster_ids) > 0", (project_id,),
     )
     relatives = {p["draft_id"]: p["relative"] for p in await stats.settled_posts(project_id)}
-    decisions = [("editor_rejected", row, 3.0) for row in rejected]
-    decisions += [("editor_approved", row, 3.0 * min(1.5, max(0.5, relatives.get(row["id"], 1.0)))) for row in approved]
+    manual_rows = await db.fetchall(
+        "SELECT cluster_id FROM editorial_examples WHERE project_id = %s "
+        "AND COALESCE(meta->>'manual_label', '') = 'true' AND cluster_id IS NOT NULL",
+        (project_id,),
+    )
+    manual_cids = {int(r["cluster_id"]) for r in manual_rows}
+    decisions = [("editor_rejected", row, 3.0) for row in rejected if row["cluster_ids"][0] not in manual_cids]
+    decisions += [
+        ("editor_approved", row, 3.0 * min(1.5, max(0.5, relatives.get(row["id"], 1.0))))
+        for row in approved if row["cluster_ids"][0] not in manual_cids
+    ]
     vectors_by_cluster = await _cluster_vectors([row["cluster_ids"][0] for _, row, _ in decisions], embed_titles=True)
     editor_count = 0
     for kind, row, weight in decisions:
@@ -933,6 +979,9 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
         await db.execute(
             "DELETE FROM editorial_examples WHERE project_id = %s AND source_kind = 'auto_published'", (project_id,),
         )
+    await db.execute(
+        "DELETE FROM editorial_examples WHERE project_id = %s AND source_kind = 'stream_unlabeled'", (project_id,),
+    )
     positives = await db.fetchall(
         "SELECT hook_embedding FROM editorial_examples WHERE project_id = %s AND label = 1 AND hook_embedding IS NOT NULL "
         "AND COALESCE(meta->>'vector_source', 'title') = 'title'",
@@ -942,8 +991,10 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
     if positives:
         limit = 3 * len(positives)
         stream = await db.fetchall(
-            "SELECT c.id, c.title FROM clusters c WHERE c.project_id = %s AND c.last_seen < now() - interval '3 days' "
+            "SELECT c.id, c.title, c.last_seen FROM clusters c WHERE c.project_id = %s AND c.last_seen < now() - interval '3 days' "
             "AND NOT EXISTS (SELECT 1 FROM drafts d WHERE c.id = ANY(d.cluster_ids)) "
+            "AND NOT EXISTS (SELECT 1 FROM editorial_examples e WHERE e.project_id = c.project_id "
+            "AND e.cluster_id = c.id AND e.source_kind IN ('editor_approved', 'editor_rejected')) "
             "ORDER BY c.last_seen DESC LIMIT %s", (project_id, limit),
         )
         stream_vectors = await _cluster_vectors([r["id"] for r in stream], embed_titles=True)
@@ -958,9 +1009,12 @@ async def sync_examples(project_id: int, *, include_auto_published: bool | None 
             hook = extract_hook_text(row["title"])
             if not hook:
                 continue
+            meta = {"vector_source": "title"}
+            if row.get("last_seen") is not None:
+                meta["published_at"] = row["last_seen"].isoformat()
             await _upsert_example(project_id, {"label": 0, "source_kind": "stream_unlabeled", "hook_text": hook,
                                                "sample_weight": 0.3, "cluster_id": row["id"],
-                                               "meta": {"vector_source": "title"}}, cluster["vector"])
+                                               "meta": meta}, cluster["vector"])
             stream_count += 1
     return {"reference": reference_count, "editor": editor_count, "stream": stream_count, "auto_published": auto_count}
 
@@ -975,10 +1029,9 @@ async def _feature_data(project_id: int, cluster_ids: list[int]) -> dict[int, di
         (list(clusters),),
     )
     published = await db.fetchall(
-        "SELECT published_centroid FROM clusters WHERE project_id = %s AND published_centroid IS NOT NULL "
-        "AND published_at > now() - interval '72 hours'", (project_id,),
+        "SELECT id, published_at, published_centroid FROM clusters WHERE project_id = %s "
+        "AND published_centroid IS NOT NULL AND published_at IS NOT NULL", (project_id,),
     )
-    published_matrix = _normalize_rows([r["published_centroid"] for r in published]) if published else np.empty((0, 0))
     by_cluster: dict[int, list] = {cid: [] for cid in clusters}
     for item in items:
         by_cluster[item["cluster_id"]].append(item)
@@ -986,15 +1039,27 @@ async def _feature_data(project_id: int, cluster_ids: list[int]) -> dict[int, di
     out = {}
     for cid, cluster in clusters.items():
         rows = by_cluster[cid]
+        ref_time = cluster.get("last_seen") or now
         topic_values = [float(r["topic_score"]) for r in rows if r["topic_score"] is not None]
         performance = [float(r["performance"]) for r in rows if r["performance"] is not None]
-        recent = sum((now - r["published_at"]).total_seconds() <= 6 * 3600 for r in rows)
+        recent = sum(
+            0 <= (ref_time - r["published_at"]).total_seconds() <= 6 * 3600
+            for r in rows if r.get("published_at") is not None
+        )
         centroid = _unit(cluster.get("centroid"))
         if centroid is None:
             centroid = cluster["vector"]
         recent_sim = 0.0
-        if centroid is not None and len(published_matrix) and published_matrix.shape[1] == len(centroid):
-            recent_sim = max(0.0, float(np.max(published_matrix @ centroid)))
+        if centroid is not None and published:
+            prior = [
+                r["published_centroid"] for r in published
+                if r["id"] != cid and r["published_at"] <= ref_time
+                and (ref_time - r["published_at"]).total_seconds() <= 72 * 3600
+            ]
+            if prior:
+                published_matrix = _normalize_rows(prior)
+                if len(published_matrix) and published_matrix.shape[1] == len(centroid):
+                    recent_sim = max(0.0, float(np.max(published_matrix @ centroid)))
         out[cid] = {
             "recent_published_sim": recent_sim,
             "coverage": scoring.coverage(cluster["source_count"]),

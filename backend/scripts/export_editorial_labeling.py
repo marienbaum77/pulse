@@ -11,7 +11,10 @@ import asyncio
 import csv
 import io
 import json
+import re
 import sys
+import xml.etree.ElementTree as ET
+import zipfile
 from pathlib import Path
 
 import numpy as np
@@ -123,14 +126,60 @@ def write_blind(blind: list[dict], path: Path) -> None:
         path.write_text("".join(json.dumps(r, ensure_ascii=False) + "\n" for r in blind), encoding="utf-8")
 
 
+def _read_xlsx_rows(path: Path) -> list[dict]:
+    ns = {"main": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    with zipfile.ZipFile(path) as zf:
+        shared_strings: list[str] = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+            for si in root.findall("main:si", ns):
+                shared_strings.append("".join(t.text or "" for t in si.findall(".//main:t", ns)))
+        sheet = ET.fromstring(zf.read("xl/worksheets/sheet1.xml"))
+        raw_rows: list[list[str]] = []
+        for row_el in sheet.findall(".//main:row", ns):
+            vals = [""] * 16
+            for cell in row_el.findall("main:c", ns):
+                m = re.match(r"([A-Z]+)", cell.get("r", "A1"))
+                col_idx = 0
+                for ch in (m.group(1) if m else "A"):
+                    col_idx = col_idx * 26 + (ord(ch) - ord("A") + 1)
+                col_idx -= 1
+                t = cell.get("t")
+                v_el = cell.find("main:v", ns)
+                is_el = cell.find("main:is", ns)
+                if t == "s" and v_el is not None and v_el.text is not None:
+                    val = shared_strings[int(v_el.text)]
+                elif t == "inlineStr" and is_el is not None:
+                    val = "".join(x.text or "" for x in is_el.findall(".//main:t", ns))
+                elif v_el is not None and v_el.text is not None:
+                    val = v_el.text
+                else:
+                    val = ""
+                if col_idx < len(vals):
+                    vals[col_idx] = val
+            raw_rows.append(vals)
+    if not raw_rows:
+        return []
+    headers = [h.strip() for h in raw_rows[0] if h.strip()]
+    out = []
+    for r in raw_rows[1:]:
+        if not any(r):
+            continue
+        out.append({headers[i]: r[i] for i in range(min(len(headers), len(r)))})
+    return out
+
+
 def merge_labeled_with_sidecar(labeled_path: Path, sidecar_path: Path) -> tuple[list[dict], float | None]:
-    raw = labeled_path.read_text(encoding="utf-8-sig")
-    if labeled_path.suffix.lower() == ".csv":
-        sample = raw[:2048]
-        dialect = csv.excel_tab if sample.count("\t") > sample.count(",") else csv.excel
-        labeled_rows = list(csv.DictReader(io.StringIO(raw), dialect=dialect))
+    if labeled_path.suffix.lower() == ".xlsx":
+        labeled_rows = _read_xlsx_rows(labeled_path)
     else:
-        labeled_rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
+        raw = labeled_path.read_text(encoding="utf-8-sig")
+        if labeled_path.suffix.lower() == ".csv":
+            sample = raw[:2048]
+            dialect = csv.excel_tab if sample.count("\t") > sample.count(",") else csv.excel
+            labeled_rows = list(csv.DictReader(io.StringIO(raw), dialect=dialect))
+        else:
+            labeled_rows = [json.loads(line) for line in raw.splitlines() if line.strip()]
     sidecar_by_id = {
         int(row["cluster_id"]): row
         for row in (json.loads(line) for line in sidecar_path.read_text(encoding="utf-8-sig").splitlines() if line.strip())
@@ -138,15 +187,24 @@ def merge_labeled_with_sidecar(labeled_path: Path, sidecar_path: Path) -> tuple[
     merged = []
     y1, y2 = [], []
     for row in labeled_rows:
-        label_str = str(row.get("label") if row.get("label") is not None else "").strip()
-        if label_str not in {"0", "1"}:
+        raw_label = str(row.get("label") if row.get("label") is not None else "").strip()
+        if raw_label in {"0.0", "1.0"}:
+            raw_label = raw_label[0]
+        if raw_label not in {"0", "1"}:
             continue
-        cid = int(row["cluster_id"])
+        try:
+            cid = int(float(str(row.get("cluster_id") or "").strip()))
+        except ValueError:
+            continue
         if cid not in sidecar_by_id:
+            if cid in {0, 1} and not str(row.get("published_at") or "").strip()[:4].isdigit():
+                continue
             raise ValueError(f"Сюжет cluster_id={cid} отсутствует в sidecar-файле")
         meta = sidecar_by_id[cid]
-        label = int(label_str)
+        label = int(raw_label)
         label2_str = str(row.get("label_2") if row.get("label_2") is not None else "").strip()
+        if label2_str in {"0.0", "1.0"}:
+            label2_str = label2_str[0]
         if label2_str in {"0", "1"}:
             y1.append(label)
             y2.append(int(label2_str))
@@ -154,10 +212,55 @@ def merge_labeled_with_sidecar(labeled_path: Path, sidecar_path: Path) -> tuple[
             **meta,
             "label": label,
             "source_kind": "editor_approved" if label else "editor_rejected",
-            "sample_weight": 1.0,
+            "sample_weight": 3.0,
         })
     kappa = cohen_kappa(y1, y2) if len(y1) >= 2 else None
     return merged, kappa
+
+
+async def apply_labels_to_project(project_id: int, merged: list[dict], *, train: bool = False) -> dict:
+    from app import db
+    from app.pipeline import editorial_model
+
+    await db.open_pool()
+    try:
+        cids = [int(r["cluster_id"]) for r in merged]
+        vectors = await editorial_model._cluster_vectors(cids, embed_titles=True)
+        applied = 0
+        for row in merged:
+            cid = int(row["cluster_id"])
+            cluster = vectors.get(cid)
+            if not cluster:
+                continue
+            hook = editorial_model.extract_hook_text(cluster["title"])
+            if not hook:
+                continue
+            vec = cluster["vector"] if cluster.get("vector_source") == "title" else None
+            meta = {
+                "manual_label": True,
+                "vector_source": "title" if vec is not None else "missing",
+                "published_at": str(row.get("created_at") or ""),
+            }
+            if vec is None:
+                meta["excluded"] = True
+            await editorial_model._upsert_example(
+                project_id,
+                {
+                    "label": int(row["label"]),
+                    "source_kind": "editor_approved" if int(row["label"]) == 1 else "editor_rejected",
+                    "hook_text": hook,
+                    "sample_weight": 3.0,
+                    "cluster_id": cid,
+                    "meta": meta,
+                },
+                vec,
+            )
+            if vec is not None:
+                applied += 1
+        state = await editorial_model.train_project(project_id) if train else None
+        return {"applied": applied, "skipped_draft": 0, "state": state}
+    finally:
+        await db.close_pool()
 
 
 async def fetch_project_clusters(project_id: int) -> list[dict]:
@@ -209,8 +312,10 @@ async def main() -> None:
     parser.add_argument("--project", type=int, help="номер проекта для выгрузки")
     parser.add_argument("--count", type=int, default=180, help="число сюжетов для выгрузки (по умолчанию 180)")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--import-labels", type=Path, help="размеченный CSV/JSONL для слияния с sidecar")
+    parser.add_argument("--import-labels", type=Path, help="размеченный CSV/XLSX/JSONL для слияния с sidecar")
     parser.add_argument("--sidecar", type=Path, help="файл со скрытыми оценками LLM и признаками по cluster_id")
+    parser.add_argument("--apply-to-project", type=int, help="записать импортированные метки в editorial_examples проекта")
+    parser.add_argument("--train", action="store_true", help="переобучить модель проекта после --apply-to-project")
     parser.add_argument("--out", type=Path, required=True, help="выходной файл (слепой CSV/JSONL или тестовый JSONL)")
     args = parser.parse_args()
     sidecar_path = args.sidecar or args.out.with_suffix(".sidecar.jsonl")
@@ -220,6 +325,16 @@ async def main() -> None:
         print(f"Импортировано {len(merged)} размеченных сюжетов -> {args.out}")
         if kappa is not None:
             print(f"Согласованность разметчиков (Cohen's kappa): {kappa:.3f}")
+        if args.apply_to_project:
+            res = await apply_labels_to_project(args.apply_to_project, merged, train=args.train)
+            print(f"Добавлено в проект {args.apply_to_project}: {res['applied']} (сохранено решений по черновикам: {res['skipped_draft']})")
+            if res["state"]:
+                st = res["state"]
+                m = st.get("metrics") or {}
+                print(
+                    f"Модель переобучена: stage={st.get('stage')}, t8={st.get('t8')}, "
+                    f"n_gold={m.get('n_gold')}, roc_auc={m.get('roc_auc')}, pr_auc={m.get('pr_auc')}"
+                )
         return
     if not args.project:
         raise SystemExit("Укажите --project для выгрузки или --import-labels для импорта разметки")

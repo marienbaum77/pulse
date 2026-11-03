@@ -27,6 +27,7 @@ async def export(project_id: int) -> list[dict]:
             "AND i.published_at >= now() - interval '6 hours'), 0) AS recent_items, "
             "COALESCE((SELECT avg(i.topic_score) FROM items i WHERE i.cluster_id = e.cluster_id "
             "AND i.status = 'clustered' AND i.topic_score IS NOT NULL), 0.5) AS topic_fit, "
+            "CASE WHEN COALESCE(c.interest_model, 'llm') = 'llm' THEN c.interest ELSE NULL END AS llm_score, "
             "p.topic, COALESCE(p.interest_criteria, '') AS interest_criteria "
             "FROM editorial_examples e JOIN projects p ON p.id = e.project_id "
             "LEFT JOIN clusters c ON c.id = e.cluster_id WHERE e.project_id = %s ORDER BY e.created_at, e.id",
@@ -43,6 +44,7 @@ async def export(project_id: int) -> list[dict]:
         "source_count": int(row["source_count"]),
         "recent_items": int(row["recent_items"]),
         "topic_fit": float(row["topic_fit"]),
+        "llm_score": float(row["llm_score"]) if row["llm_score"] is not None else None,
         "cluster_id": row["cluster_id"],
         "created_at": row["observed_at"].isoformat(),
         "sample_weight": float(row["sample_weight"]),
