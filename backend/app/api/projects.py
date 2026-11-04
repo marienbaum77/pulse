@@ -58,7 +58,7 @@ class ProjectBody(BaseModel):
     slot_min_interest: float | None = Field(None, ge=0, le=10)
     # Чем канал считает материал сильным и слабым; пусто — стандартные критерии модели.
     interest_criteria: str = Field("", max_length=2000)
-    interest_mode: Literal["llm", "local"] = "llm"
+    interest_mode: Literal["llm", "hybrid", "local"] = "llm"
     reference_tg_channels: list[str] = Field(default_factory=list, max_length=5)
     # Новый пост — ответ на связанный пост за последние N дней; 0 — не отвечать.
     reply_related_days: int = Field(14, ge=0, le=60)

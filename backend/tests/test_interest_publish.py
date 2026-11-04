@@ -259,3 +259,120 @@ async def test_local_mode_blocks_instant_and_single_thresholds_until_stage_ab_wi
     project = await get_project(pid)
     assert single["id"] in _ids(await select_clusters(project, 100))
     assert set(await queue_instant(project)) == {row["id"], single["id"]}
+
+
+def test_hybrid_rank_score_spreads_window_and_caps_low_raw_score():
+    import numpy as np
+
+    # При окне < 20 возвращается исходная оценка LLM
+    assert interest.compute_rank_score(7.5, [7.0] * 15) == 7.5
+    # Окно из 30 оценок в диапазоне 7–9 разводится по шкале 0..10
+    window = np.linspace(7.0, 9.0, 30).tolist()
+    assert interest.compute_rank_score(7.0, window) == 0.0
+    assert 4.5 <= interest.compute_rank_score(8.0, window) <= 5.5
+    assert interest.compute_rank_score(9.0, window) == 10.0
+    # Сюжет с сырой оценкой 3 не поднимается выше 5 даже на фоне более низких оценок
+    low_window = [1.0] * 29 + [3.0]
+    assert interest.compute_rank_score(3.0, low_window) <= 5.0
+
+
+async def test_hybrid_mode_few_shot_excludes_future_and_duplicates_and_keeps_raw_score():
+    from datetime import datetime, timezone
+    import numpy as np
+
+    pid = await make_project()
+    await db.execute("UPDATE projects SET interest_mode = 'hybrid' WHERE id = %s", (pid,))
+    project = await get_project(pid)
+
+    t_past = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
+    t_cand = datetime(2026, 10, 10, 12, 0, tzinfo=timezone.utc)
+    t_future = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
+
+    cand = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, item_count, mode, first_seen, last_seen) "
+        "VALUES (%s, 'Кандидат для гибридной оценки', 2, 'news', %s, %s) RETURNING id",
+        (pid, t_cand, t_cand),
+    )
+    vec = np.zeros(256, dtype=np.float32)
+    vec[0] = 1.0
+    await db.execute(
+        "INSERT INTO items(project_id, url_hash, title, text, published_at, status, cluster_id, title_embedding) "
+        "VALUES (%s, 'cand-h', 'Кандидат для гибридной оценки', 'Текст материала.', %s, 'clustered', %s, %s)",
+        (pid, t_cand, cand["id"], vec),
+    )
+
+    class CapturingChat(_Chat):
+        def __init__(self, answer: str):
+            super().__init__(answer)
+            self.last_system = ""
+
+        async def chat(self, system: str, user: str, **kw) -> str:
+            self.last_system = system
+            return await super().chat(system, user, **kw)
+
+    chat = CapturingChat('{"score": 8.0, "reason": "важный релиз"}')
+    # До накопления по 10 примеров каждого класса блок few-shot не включается
+    for i in range(9):
+        await db.execute(
+            "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, created_at, meta) "
+            "VALUES (%s, 1, 'editor_approved', %s, %s, %s, %s)",
+            (pid, f"Одобренный прошлый {i}", vec, t_past, Jsonb({"decided_at": t_past.isoformat(), "vector_source": "title"})),
+        )
+        await db.execute(
+            "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, created_at, meta) "
+            "VALUES (%s, 0, 'editor_rejected', %s, %s, %s, %s)",
+            (pid, f"Отклонённый прошлый {i}", vec, t_past, Jsonb({"decided_at": t_past.isoformat(), "vector_source": "title"})),
+        )
+    assert await interest.rate_cluster(project, chat, cand["id"]) == 8.0
+    assert "Примеры решений редактора канала" not in chat.last_system
+
+    # Добавляем 10-й пример каждого класса в прошлом + будущий пример + дубликат из audience_hint + manual_label
+    await db.execute(
+        "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, created_at, meta) "
+        "VALUES (%s, 1, 'editor_approved', 'Пост из подсказки просмотров', %s, %s, %s)",
+        (pid, vec, t_past, Jsonb({"decided_at": t_past.isoformat(), "vector_source": "title"})),
+    )
+    await db.execute(
+        "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, created_at, meta) "
+        "VALUES (%s, 1, 'editor_approved', 'Одобренный прошлый 9', %s, %s, %s)",
+        (pid, vec, t_past, Jsonb({"decided_at": t_past.isoformat(), "vector_source": "title"})),
+    )
+    await db.execute(
+        "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, created_at, meta) "
+        "VALUES (%s, 0, 'editor_rejected', 'Отклонённый прошлый 9', %s, %s, %s)",
+        (pid, vec, t_past, Jsonb({"decided_at": t_past.isoformat(), "vector_source": "title"})),
+    )
+    await db.execute(
+        "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, created_at, meta) "
+        "VALUES (%s, 1, 'editor_approved', 'Будущее решение редактора', %s, %s, %s)",
+        (pid, vec, t_future, Jsonb({"decided_at": t_future.isoformat(), "vector_source": "title"})),
+    )
+    await db.execute(
+        "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, created_at, meta) "
+        "VALUES (%s, 1, 'editor_approved', 'Ручная разметка из таблицы', %s, %s, %s)",
+        (pid, vec, t_past, Jsonb({"decided_at": t_past.isoformat(), "vector_source": "title", "manual_label": True})),
+    )
+    await db.execute(
+        "INSERT INTO kv(key, value) VALUES (%s, %s)",
+        (f"audience:{pid}", Jsonb({"top": ["Пост из подсказки просмотров"], "bottom": ["Слабый пост"], "median_views": 100})),
+    )
+    # Заполняем окно из 25 оценок hybrid:v1 в диапазоне 7..9
+    for i in range(25):
+        await db.execute(
+            "INSERT INTO clusters(project_id, title, item_count, mode, interest, interest_model, first_seen, last_seen) "
+            "VALUES (%s, %s, 2, 'news', %s, 'hybrid:v1', now(), now())",
+            (pid, f"Оконный сюжет {i}", 7.0 + 2.0 * (i / 24.0)),
+        )
+    await db.execute("UPDATE clusters SET interest = NULL, interest_model = NULL WHERE id = %s", (cand["id"],))
+    raw_score = await interest.rate_cluster(project, chat, cand["id"])
+    assert raw_score == 8.0
+    assert "Примеры решений редактора канала" in chat.last_system
+    assert "Будущее решение редактора" not in chat.last_system
+    assert "Ручная разметка из таблицы" not in chat.last_system
+    assert chat.last_system.count("Пост из подсказки просмотров") == 1  # только в audience_hint, без дубля в few-shot
+
+    saved = await db.fetchone("SELECT interest, interest_rank, interest_model FROM clusters WHERE id = %s", (cand["id"],))
+    assert saved["interest"] == 8.0
+    assert saved["interest_model"] == "hybrid:v1"
+    assert saved["interest_rank"] is not None and 4.0 <= float(saved["interest_rank"]) <= 6.0
+
