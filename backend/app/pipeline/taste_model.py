@@ -180,6 +180,7 @@ def fit_taste_model(
     # Оценка обобщающей способности по расширяющемуся окну (OOF) и выбор C
     oof_indices: list[int] = []
     oof_z: list[float] = []
+    blend_oof_indices: list[int] = []
     oof_pct: list[float] = []
     oof_llm_rank: list[float] = []
     fold_rocs: list[float] = []
@@ -216,6 +217,10 @@ def fit_taste_model(
             fold_rocs.append(roc_auc(y[va_idx], np.asarray(va_scores)))
             fold_prs.append(average_precision(y[va_idx], np.asarray(va_scores)))
 
+        fold_trained = (
+            int((y[tr_idx] == 1).sum()) >= MIN_CLASS_EXAMPLES
+            and int((y[tr_idx] == 0).sum()) >= MIN_CLASS_EXAMPLES
+        )
         tr_llm = [
             float(llm_scores[valid_indices[i]])
             for i in tr_idx
@@ -225,11 +230,12 @@ def fit_taste_model(
             z_val = float(va_scores[local_pos])
             oof_indices.append(int(row_idx))
             oof_z.append(z_val)
-            pct = taste_percentile(z_val, tr_scores[-WINDOW_LIMIT:])
-            oof_pct.append(pct if pct is not None else 5.0)
             orig_idx = valid_indices[int(row_idx)]
-            if llm_scores and orig_idx in llm_scores and llm_scores[orig_idx] is not None:
+            if fold_trained and llm_scores and orig_idx in llm_scores and llm_scores[orig_idx] is not None:
+                pct = taste_percentile(z_val, tr_scores[-WINDOW_LIMIT:])
                 raw_llm = float(llm_scores[orig_idx])
+                blend_oof_indices.append(int(row_idx))
+                oof_pct.append(pct if pct is not None else 5.0)
                 oof_llm_rank.append(compute_rank_score(raw_llm, tr_llm[-WINDOW_LIMIT:] if len(tr_llm) >= WINDOW_MIN else [raw_llm]))
 
     # Финальное обучение на всей выборке dev с групповой кросс-валидацией
@@ -248,11 +254,11 @@ def fit_taste_model(
     b_val = float(clf.intercept_[0])
     chosen_c = float(np.atleast_1d(clf.C_)[0])
 
-    # Подбор веса смешения w по сетке 0.3..0.9 строго на OOF внутри dev
+    # Подбор веса смешения w по сетке 0.3..0.9 строго на OOF-фолдах dev, достигших порога trained (иначе w = 0.7)
     best_blend = DEFAULT_BLEND_WEIGHT
-    if len(oof_llm_rank) == len(oof_indices) and len(oof_indices) >= WINDOW_MIN:
-        y_oof_arr = y[np.asarray(oof_indices, dtype=int)]
-        if len(np.unique(y_oof_arr)) == 2:
+    if len(oof_llm_rank) == len(blend_oof_indices) and len(blend_oof_indices) >= 2 * MIN_CLASS_EXAMPLES:
+        y_oof_arr = y[np.asarray(blend_oof_indices, dtype=int)]
+        if int((y_oof_arr == 1).sum()) >= 10 and int((y_oof_arr == 0).sum()) >= 10:
             best_ap = -1.0
             llm_arr = np.asarray(oof_llm_rank, dtype=float)
             taste_arr = np.asarray(oof_pct, dtype=float)

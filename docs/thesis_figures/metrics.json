@@ -1,196 +1,215 @@
 {
+  "evaluation_type": "отложенная выборка test (однократный финальный прогон, модель зафиксирована на dev)",
   "parameters": {
-    "data": null,
-    "synthetic": true,
-    "test_frac": 0.2,
+    "data": "/app/sample_data/labeling_project1_labeled.csv",
+    "synthetic": false,
     "seed": 42,
-    "ablate": [
-      "anchor",
-      "knn",
-      "taste_only"
-    ],
     "bootstrap_rounds": 1000,
     "latency_runs": 1000,
-    "split": "grouped temporal by cluster_id; thresholds fitted on train only",
-    "provider": null
+    "split": "strict temporal holdout (dev -> test) without cluster_id or event_group overlap"
   },
-  "warning": "СИНТЕТИЧЕСКИЙ демо-прогон — не реальная оценка качества",
-  "n_rows": 240,
-  "n_train": 192,
-  "n_test": 48,
-  "proposed_train_coverage_at_8": 0.5,
+  "warning": null,
+  "n_rows": 179,
+  "n_train": 126,
+  "n_train_positives": 24,
+  "train_positive_rate": 0.1905,
+  "n_test": 53,
+  "n_test_positives": 10,
+  "test_positive_rate": 0.1887,
+  "hybrid_train_coverage_at_8": 0.10317460317460317,
+  "taste_model_dev_cv": {
+    "stage": "trained",
+    "C": 0.059948,
+    "blend_weight": 0.7,
+    "cv_roc_auc": 0.7546791443850267,
+    "cv_roc_auc_ci95": [
+      0.6056124568307995,
+      0.872287082283279
+    ],
+    "cv_pr_auc": 0.39394009810468933,
+    "cv_pr_auc_ci95": [
+      0.22257433540423044,
+      0.6107065229057663
+    ],
+    "thresholds_allowed": true,
+    "state_bytes": 18992
+  },
   "memory_measurement": "rss_peak_mb — пиковый прирост Python-аллокаций по tracemalloc, не RSS всего процесса",
   "methods": {
-    "proposed": {
-      "pr_auc": 1.0,
-      "roc_auc": 1.0,
-      "precision_at_5": 1.0,
-      "precision_at_10": 1.0,
-      "precision_at_8": 1.0,
-      "fpr_at_8": 0.0,
-      "fpr_same_coverage": 0.0,
-      "coverage_at_8": 0.5,
-      "coverage_same": 0.5,
+    "hybrid": {
+      "pr_auc": 0.5638270944741531,
+      "roc_auc": 0.7848837209302325,
+      "precision_at_5": 0.8,
+      "precision_at_10": 0.4,
+      "precision_at_8": 0.75,
+      "fpr_at_8": 0.023255813953488372,
+      "fpr_same_coverage": 0.023255813953488372,
+      "coverage_at_8": 0.07547169811320754,
+      "coverage_same": 0.07547169811320754,
       "ci95": {
         "pr_auc": [
-          1.0,
-          1.0
+          0.2655999287341199,
+          0.8178819390267158
         ],
         "roc_auc": [
-          1.0,
-          1.0
+          0.6262455954897815,
+          0.9255389422245286
         ],
         "precision_at_5": [
-          1.0,
+          0.2,
           1.0
         ],
         "precision_at_10": [
-          1.0,
-          1.0
+          0.1,
+          0.8
         ],
         "precision_at_8": [
-          1.0,
+          0.0,
           1.0
         ],
         "fpr_at_8": [
           0.0,
-          0.0
+          0.07697368421052628
         ],
         "fpr_same_coverage": [
           0.0,
-          0.0
+          0.07697368421052628
         ],
         "coverage_at_8": [
-          0.375,
-          0.625
+          0.018867924528301886,
+          0.1509433962264151
         ],
         "coverage_same": [
-          0.375,
-          0.625
+          0.018867924528301886,
+          0.1509433962264151
         ]
       },
-      "n_test": 48,
+      "n_test": 53,
       "same_coverage_threshold": 8.0,
-      "stage": "AB",
-      "latency_median_ms": 0.3118,
+      "stage": "trained",
+      "blend_weight": 0.7,
+      "C": 0.059948,
+      "thresholds_allowed": true,
+      "latency_median_ms": 0.2149085,
       "latency_ci95": [
-        0.3018,
-        0.64891
+        0.197908,
+        0.438763975
       ],
-      "rss_peak_mb": 0.072113037109375,
-      "tracemalloc_peak_mb": 0.072113037109375,
-      "bank_bytes": 24576,
-      "state_bytes": 1732
+      "rss_peak_mb": 0.0554656982421875,
+      "tracemalloc_peak_mb": 0.0554656982421875,
+      "state_bytes": 18992
     },
-    "anchor": {
-      "pr_auc": 1.0,
-      "roc_auc": 1.0,
-      "precision_at_5": 1.0,
-      "precision_at_10": 1.0,
-      "precision_at_8": 1.0,
-      "fpr_at_8": 0.0,
-      "fpr_same_coverage": 0.0,
-      "coverage_at_8": 0.5,
-      "coverage_same": 0.5,
+    "llm": {
+      "pr_auc": 0.5319579020904064,
+      "roc_auc": 0.7186046511627907,
+      "precision_at_5": 0.8,
+      "precision_at_10": 0.4,
+      "precision_at_8": 0.23529411764705882,
+      "fpr_at_8": 0.3023255813953488,
+      "fpr_same_coverage": 0.023255813953488372,
+      "coverage_at_8": 0.32075471698113206,
+      "coverage_same": 0.07547169811320754,
       "ci95": {
         "pr_auc": [
-          1.0,
-          1.0
+          0.18585283184195492,
+          0.7282648375693439
         ],
         "roc_auc": [
-          1.0,
-          1.0
+          0.5499127906976745,
+          0.8697965116279069
         ],
         "precision_at_5": [
-          1.0,
+          0.0,
           1.0
         ],
         "precision_at_10": [
-          1.0,
-          1.0
+          0.1,
+          0.7
         ],
         "precision_at_8": [
-          1.0,
-          1.0
+          0.05555555555555555,
+          0.45454545454545453
         ],
         "fpr_at_8": [
-          0.0,
-          0.0
+          0.15783625730994152,
+          0.45
         ],
         "fpr_same_coverage": [
           0.0,
-          0.0
+          0.07142857142857142
         ],
         "coverage_at_8": [
-          0.375,
-          0.625
+          0.18867924528301888,
+          0.4528301886792453
         ],
         "coverage_same": [
-          0.375,
-          0.625
+          0.018867924528301886,
+          0.1509433962264151
         ]
       },
-      "n_test": 48,
-      "same_coverage_threshold": 8.0,
-      "stage": "AB"
+      "n_test": 53,
+      "same_coverage_threshold": 9.0
     },
-    "knn": {
-      "pr_auc": 1.0,
-      "roc_auc": 1.0,
-      "precision_at_5": 1.0,
-      "precision_at_10": 1.0,
-      "precision_at_8": 1.0,
-      "fpr_at_8": 0.0,
-      "fpr_same_coverage": 0.0,
-      "coverage_at_8": 0.5,
-      "coverage_same": 0.5,
+    "taste_model": {
+      "pr_auc": 0.5765938697318009,
+      "roc_auc": 0.8534883720930233,
+      "precision_at_5": 0.8,
+      "precision_at_10": 0.6,
+      "precision_at_8": 0.46153846153846156,
+      "fpr_at_8": 0.16279069767441862,
+      "fpr_same_coverage": 0.20930232558139536,
+      "coverage_at_8": 0.24528301886792453,
+      "coverage_same": 0.3018867924528302,
       "ci95": {
         "pr_auc": [
-          1.0,
-          1.0
+          0.3096433537132489,
+          0.8750318309141838
         ],
         "roc_auc": [
-          1.0,
-          1.0
+          0.7206132336655593,
+          0.9556949583718778
         ],
         "precision_at_5": [
-          1.0,
+          0.2,
           1.0
         ],
         "precision_at_10": [
-          1.0,
-          1.0
+          0.2,
+          0.9
         ],
         "precision_at_8": [
-          1.0,
-          1.0
+          0.19968750000000002,
+          0.75
         ],
         "fpr_at_8": [
-          0.0,
-          0.0
+          0.0666304347826087,
+          0.2857142857142857
         ],
         "fpr_same_coverage": [
-          0.0,
-          0.0
+          0.09090909090909091,
+          0.34092294900221726
         ],
         "coverage_at_8": [
-          0.3541666666666667,
-          0.6458333333333334
+          0.1320754716981132,
+          0.37735849056603776
         ],
         "coverage_same": [
-          0.3541666666666667,
-          0.6458333333333334
+          0.18867924528301888,
+          0.4339622641509434
         ]
       },
-      "n_test": 48,
-      "same_coverage_threshold": 8.0,
-      "stage": "AB"
+      "n_test": 53,
+      "same_coverage_threshold": 7.5,
+      "stage": "trained",
+      "blend_weight": 0.7,
+      "C": 0.059948,
+      "thresholds_allowed": true
     },
-    "taste_only": {
-      "pr_auc": 1.0,
-      "roc_auc": 1.0,
-      "precision_at_5": 1.0,
-      "precision_at_10": 1.0,
+    "nws": {
+      "pr_auc": 0.24185426521764594,
+      "roc_auc": 0.5790697674418605,
+      "precision_at_5": 0.0,
+      "precision_at_10": 0.2,
       "precision_at_8": 0.0,
       "fpr_at_8": 0.0,
       "fpr_same_coverage": 0.0,
@@ -198,20 +217,20 @@
       "coverage_same": 0.0,
       "ci95": {
         "pr_auc": [
-          1.0,
-          1.0
+          0.124960747574283,
+          0.4336020158800958
         ],
         "roc_auc": [
-          1.0,
-          1.0
+          0.3874232017982018,
+          0.7833333333333333
         ],
         "precision_at_5": [
-          1.0,
-          1.0
+          0.0,
+          0.4
         ],
         "precision_at_10": [
-          1.0,
-          1.0
+          0.0,
+          0.5
         ],
         "precision_at_8": [
           0.0,
@@ -234,87 +253,35 @@
           0.0
         ]
       },
-      "n_test": 48,
-      "same_coverage_threshold": 8.0,
-      "stage": "A_only"
-    },
-    "nws": {
-      "pr_auc": 0.9652563677106011,
-      "roc_auc": 0.9618055555555556,
-      "precision_at_5": 1.0,
-      "precision_at_10": 1.0,
-      "precision_at_8": 1.0,
-      "fpr_at_8": 0.0,
-      "fpr_same_coverage": 0.125,
-      "coverage_at_8": 0.041666666666666664,
-      "coverage_same": 0.5208333333333334,
-      "ci95": {
-        "pr_auc": [
-          0.9096636282815969,
-          0.9979531618239811
-        ],
-        "roc_auc": [
-          0.9050845418812686,
-          0.9981490723936277
-        ],
-        "precision_at_5": [
-          1.0,
-          1.0
-        ],
-        "precision_at_10": [
-          1.0,
-          1.0
-        ],
-        "precision_at_8": [
-          0.0,
-          1.0
-        ],
-        "fpr_at_8": [
-          0.0,
-          0.0
-        ],
-        "fpr_same_coverage": [
-          0.0,
-          0.2692307692307692
-        ],
-        "coverage_at_8": [
-          0.0,
-          0.10416666666666667
-        ],
-        "coverage_same": [
-          0.375,
-          0.6666666666666666
-        ]
-      },
-      "n_test": 48,
-      "same_coverage_threshold": 5.713
+      "n_test": 53,
+      "same_coverage_threshold": 5.324999999999999
     },
     "topic": {
-      "pr_auc": 0.8945716302167642,
-      "roc_auc": 0.8611111111111112,
-      "precision_at_5": 1.0,
-      "precision_at_10": 1.0,
+      "pr_auc": 0.16661758955569608,
+      "roc_auc": 0.4,
+      "precision_at_5": 0.0,
+      "precision_at_10": 0.0,
       "precision_at_8": 0.0,
       "fpr_at_8": 0.0,
-      "fpr_same_coverage": 0.08333333333333333,
+      "fpr_same_coverage": 0.06976744186046512,
       "coverage_at_8": 0.0,
-      "coverage_same": 0.3958333333333333,
+      "coverage_same": 0.05660377358490566,
       "ci95": {
         "pr_auc": [
-          0.8054901089316072,
-          0.9751167842857884
+          0.08574829793062368,
+          0.3012241563470136
         ],
         "roc_auc": [
-          0.7355753968253969,
-          0.9616517857142857
+          0.20930026389576117,
+          0.6000621118012421
         ],
         "precision_at_5": [
-          1.0,
-          1.0
+          0.0,
+          0.0
         ],
         "precision_at_10": [
-          1.0,
-          1.0
+          0.0,
+          0.3
         ],
         "precision_at_8": [
           0.0,
@@ -326,46 +293,50 @@
         ],
         "fpr_same_coverage": [
           0.0,
-          0.20020833333333315
+          0.15555555555555556
         ],
         "coverage_at_8": [
           0.0,
           0.0
         ],
         "coverage_same": [
-          0.2708333333333333,
-          0.5416666666666666
+          0.0,
+          0.1320754716981132
         ]
       },
-      "n_test": 48,
-      "same_coverage_threshold": 0.8181810975074768
-    },
-    "llm": {
-      "status": "н/д",
-      "reason": "Нет реальных LLM-оценок; используйте --llm-scores или --run-llm"
+      "n_test": 53,
+      "same_coverage_threshold": 4.935644149780273
     }
   },
   "illustrative_cases": [
     {
-      "name": "Gemini 4 Carbon",
-      "score": 6.00520716480728
+      "name": "Gemini 4",
+      "score": null
+    },
+    {
+      "name": "Canva",
+      "score": 6.1896
+    },
+    {
+      "name": "Opera",
+      "score": 5.475
     },
     {
       "name": "Qwen 4.8",
-      "score": 6.618428407288619
+      "score": null
     },
     {
       "name": "my-list",
-      "score": 0.0018771292269035961
+      "score": null
     },
     {
       "name": "ai-bro",
-      "score": 0.012000014574774485
+      "score": null
     },
     {
       "name": "OpenClaw",
-      "score": 9.08323925858021
+      "score": null
     }
   ],
-  "case_note": "Именованные кейсы только иллюстрируют ось решения; они исключены из train, test и агрегированных метрик."
+  "case_note": "Именованные кейсы только иллюстрируют ось решения."
 }

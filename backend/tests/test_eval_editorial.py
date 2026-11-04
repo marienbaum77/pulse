@@ -195,3 +195,21 @@ def test_baselines_mode_evaluates_only_dev_and_respects_event_groups(tmp_path):
         assert len(m_full["ci95"]["pr_auc"]) == 2
     assert report["methods_dev_full"]["llm"]["roc_auc"] > 0.9
 
+
+def test_final_mode_evaluates_holdout_without_leakage(tmp_path):
+    res = run_script([
+        str(SCRIPT), "--final", "--synthetic", "--out", str(tmp_path), "--no-figures",
+    ])
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = json.loads((tmp_path / "metrics.json").read_text(encoding="utf-8"))
+    assert report["warning"] == "СИНТЕТИЧЕСКИЙ демо-прогон — не реальная оценка качества"
+    assert report["n_train"] > 20 and report["n_test"] > 20
+    for method in ("hybrid", "llm", "taste_model", "nws", "topic"):
+        assert method in report["methods"]
+        assert report["methods"][method]["roc_auc"] >= 0.0
+        assert len(report["methods"][method]["ci95"]["roc_auc"]) == 2
+        assert len(report["methods"][method]["ci95"]["pr_auc"]) == 2
+    assert report["methods"]["hybrid"]["state_bytes"] <= 20_000
+    assert report["taste_model_dev_cv"]["stage"] in {"trained", "untrained"}
+
+

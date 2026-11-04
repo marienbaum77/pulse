@@ -23,7 +23,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.pipeline.editorial_model import FEATURE_NAMES, anchor_features, score_features, serialized_state_size, train_model  # noqa: E402
 from app.pipeline.editorial_model import FEATURE_LABELS, average_precision, roc_auc  # noqa: E402
-from app.pipeline import interest, scoring  # noqa: E402
+from app.pipeline import interest, scoring, taste_model  # noqa: E402
 
 BOOTSTRAP_ROUNDS = 1000
 LATENCY_RUNS = 1000
@@ -34,13 +34,18 @@ SOURCE_KINDS = {
 }
 METHOD_LABELS = {
     "proposed": "Предложенная модель", "anchor": "Без anchor", "knn": "Без kNN", "taste_only": "Только этап A",
-    "nws": "NWS", "topic": "Косинус с темой", "llm": "LLM-судья",
+    "hybrid": "Гибридный отбор (hybrid)", "taste_model": "Модель вкуса (LogReg)",
+    "nws": "NWS (clusters.score)", "topic": "Косинус с темой", "llm": "LLM-судья (clusters.interest)",
 }
 COLORS = {
     "proposed": "#222222", "anchor": "#0072B2", "knn": "#D55E00", "taste_only": "#009E73",
+    "hybrid": "#D71921", "taste_model": "#009E73",
     "nws": "#CC79A7", "topic": "#56B4E9", "llm": "#E69F00",
 }
-DASHES = {"proposed": "-", "anchor": "--", "knn": "-.", "taste_only": ":", "nws": "--", "topic": "-.", "llm": ":"}
+DASHES = {
+    "proposed": "-", "anchor": "--", "knn": "-.", "taste_only": ":",
+    "hybrid": "-", "taste_model": "--", "nws": "--", "topic": "-.", "llm": ":",
+}
 DEMO_WARNING = "СИНТЕТИЧЕСКИЙ демо-прогон — не реальная оценка качества"
 
 
@@ -147,7 +152,20 @@ async def enrich_rows_from_db(rows: list[dict], project_id: int = 1) -> tuple[st
                 (project_id,),
             )
             db_rows = await db.fetchall(
-                "SELECT id, score, interest, interest_model FROM clusters WHERE id = ANY(%s)",
+                """SELECT c.id, c.score, c.interest, c.interest_model, c.created_at,
+                          ARRAY(
+                              SELECT w.interest
+                              FROM clusters w
+                              WHERE w.project_id = c.project_id
+                                AND w.interest IS NOT NULL
+                                AND w.interest_model = COALESCE(c.interest_model, 'llm')
+                                AND w.created_at <= c.created_at
+                                AND w.created_at >= c.created_at - INTERVAL '72 hours'
+                              ORDER BY w.created_at DESC, w.id DESC
+                              LIMIT 100
+                          ) AS rank_window
+                   FROM clusters c
+                   WHERE c.id = ANY(%s)""",
                 (cids,),
             )
         finally:
@@ -164,6 +182,8 @@ async def enrich_rows_from_db(rows: list[dict], project_id: int = 1) -> tuple[st
             if db_row["interest"] is not None and row.get("llm_score") in {None, ""}:
                 row["llm_score"] = float(db_row["interest"])
                 row["interest_model"] = str(db_row["interest_model"] or "llm")
+            if db_row.get("rank_window"):
+                row["db_rank_window"] = [float(x) for x in db_row["rank_window"] if x is not None]
     if not proj:
         return "", "", None
     topic_emb = np.asarray(proj["topic_embedding"], dtype=np.float32) if proj["topic_embedding"] is not None else None
@@ -440,7 +460,7 @@ def make_figures(report: dict, y: np.ndarray, scores: dict[str, np.ndarray], cur
             figure.suptitle("ДЕМО, синтетические данные — не результат эксперимента",
                             color="#8B0000", fontsize=11)
 
-    distribution_methods = ["proposed"] + (["llm"] if "llm" in available else [])
+    distribution_methods = (["hybrid"] if "hybrid" in available else ["proposed"]) + (["llm"] if "llm" in available else [])
     fig, axes = plt.subplots(len(distribution_methods), 1, figsize=(9, 4 * len(distribution_methods)), squeeze=False)
     for axis, name in zip(axes[:, 0], distribution_methods):
         for label, title, hatch in ((1, "Позитивы", "//"), (0, "Негативы", "..")):
@@ -485,16 +505,25 @@ def make_figures(report: dict, y: np.ndarray, scores: dict[str, np.ndarray], cur
     plt.close(fig)
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 6), gridspec_kw={"width_ratios": [1.25, 1]})
-    if state.get("stage_b_weights"):
-        contributions = np.asarray(state["stage_b_weights"]) * np.asarray(state["feature_scale"])
-        names = list(FEATURE_NAMES)
+    if state.get("model_type") == "logreg_l2":
+        w_blend = float(state.get("blend_weight", 0.7))
+        contributions = np.asarray([w_blend, 1.0 - w_blend])
+        names = ["LLM перцентиль (rank_score)", "Модель вкуса (LogReg taste_pct)"]
+        order = np.argsort(np.abs(contributions))
+        axes[0].barh([names[i] for i in order], contributions[order], color="#666666")
+        axes[0].axvline(0, color="black", linewidth=0.7)
+        axes[0].set(title="Веса компонент гибридной оценки", xlabel="Доля в итоговой оценке", xlim=(0, 1.05))
     else:
-        contributions = np.asarray([1.0, 2.0])
-        names = ["taste", "contrast_margin"]
-    order = np.argsort(np.abs(contributions))
-    axes[0].barh([FEATURE_LABELS.get(names[i], names[i]) for i in order], contributions[order], color="#666666")
-    axes[0].axvline(0, color="black", linewidth=0.7)
-    axes[0].set(title="Вклад признаков: вес × разброс", xlabel="Стандартизованный вклад")
+        if state.get("stage_b_weights"):
+            contributions = np.asarray(state["stage_b_weights"]) * np.asarray(state["feature_scale"])
+            names = list(FEATURE_NAMES)
+        else:
+            contributions = np.asarray([1.0, 2.0])
+            names = ["taste", "contrast_margin"]
+        order = np.argsort(np.abs(contributions))
+        axes[0].barh([FEATURE_LABELS.get(names[i], names[i]) for i in order], contributions[order], color="#666666")
+        axes[0].axvline(0, color="black", linewidth=0.7)
+        axes[0].set(title="Вклад признаков: вес × разброс", xlabel="Стандартизованный вклад")
     axes[0].grid(axis="x", alpha=0.25)
     scored_cases = [case for case in report["illustrative_cases"] if case["score"] is not None]
     if scored_cases:
@@ -662,9 +691,244 @@ async def run_baselines(args: argparse.Namespace) -> None:
     print(f"Метрики бейзлайнов на dev сохранены: {out_file}")
 
 
+def measure_taste_resources(state: dict, vectors: np.ndarray, raw_llm: np.ndarray) -> dict:
+    """Измеряет задержку и память для вызова линейной модели вкуса и гибридного смешения на numpy."""
+    latencies = []
+    window_raw = [float(x) for x in raw_llm[:100]]
+    window_taste = [float(taste_model.linear_score(state, vectors[i % len(vectors)]) or 0.0) for i in range(min(100, len(vectors)))]
+    tracemalloc.start()
+    for run in range(LATENCY_RUNS):
+        idx = run % len(vectors)
+        raw_val = float(raw_llm[idx])
+        started = time.perf_counter_ns()
+        r_score = interest.compute_rank_score(raw_val, window_raw)
+        t_raw = taste_model.linear_score(state, vectors[idx])
+        t_pct = taste_model.taste_percentile(t_raw, window_taste)
+        taste_model.blend_hybrid_score(r_score, t_pct, state)
+        latencies.append((time.perf_counter_ns() - started) / 1_000_000)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    return {
+        "latency_median_ms": float(np.median(latencies)),
+        "latency_ci95": [float(value) for value in np.percentile(latencies, [2.5, 97.5])],
+        "rss_peak_mb": peak / (1024 * 1024),
+        "tracemalloc_peak_mb": peak / (1024 * 1024),
+        "state_bytes": serialized_state_size(state),
+    }
+
+
+def compute_hybrid_series(rows: list[dict], vectors: np.ndarray, state: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Вычисляет оценки taste_model и hybrid в хронологическом порядке со скользящим окном 72ч (до 100 кластеров)."""
+    order = sorted(
+        range(len(rows)),
+        key=lambda i: (str(rows[i].get("published_at") or rows[i].get("created_at") or ""), -float(rows[i].get("hours_ago") or 0.0), i),
+    )
+    taste_raw_all = [taste_model.linear_score(state, vectors[i]) for i in range(len(rows))]
+    taste_scores = np.zeros(len(rows), dtype=float)
+    hybrid_scores = np.zeros(len(rows), dtype=float)
+
+    history_hours: list[float] = []
+    history_llm: list[float] = []
+    history_taste: list[float] = []
+
+    for idx in order:
+        row = rows[idx]
+        cur_hours = float(row.get("hours_ago") or 0.0)
+        raw_llm = float(row.get("llm_score") if row.get("llm_score") not in {None, ""} else 5.0)
+        raw_t = taste_raw_all[idx]
+
+        win_llm = [
+            history_llm[j]
+            for j in range(len(history_hours))
+            if abs(history_hours[j] - cur_hours) <= interest.RANK_WINDOW_HOURS
+        ][-interest.RANK_WINDOW_LIMIT:]
+        win_taste = [
+            history_taste[j]
+            for j in range(len(history_hours))
+            if abs(history_hours[j] - cur_hours) <= interest.RANK_WINDOW_HOURS
+        ][-interest.RANK_WINDOW_LIMIT:]
+
+        db_win = row.get("db_rank_window") or []
+        effective_llm_win = db_win if len(db_win) >= len(win_llm) else (win_llm + [raw_llm])
+        rank_score = interest.compute_rank_score(raw_llm, effective_llm_win)
+        t_pct = taste_model.taste_percentile(raw_t, win_taste + ([raw_t] if raw_t is not None else []))
+
+        taste_scores[idx] = float(t_pct) if t_pct is not None else (float(raw_t) if raw_t is not None else 5.0)
+        hybrid_scores[idx] = taste_model.blend_hybrid_score(rank_score, t_pct, state)
+
+        history_hours.append(cur_hours)
+        history_llm.append(raw_llm)
+        if raw_t is not None:
+            history_taste.append(float(raw_t))
+
+    return taste_scores, hybrid_scores
+
+
+async def run_final(args: argparse.Namespace) -> None:
+    """Шаг 5: обучение на всём dev и ровно один прогон на отложенном test (53 сюжета)."""
+    if args.synthetic:
+        all_rows, all_vectors, topic_vec = synthetic_data(args.seed)
+        rng = np.random.default_rng(args.seed + 77)
+        for idx, r in enumerate(all_rows):
+            r["split"] = "dev" if idx < int(len(all_rows) * 0.7) else "test"
+            r["event_group"] = str(r.get("group_id") or f"grp:{idx // 2}")
+            r["llm_score"] = min(10.0, max(1.0, 4.5 + 3.0 * int(r["label"]) + float(rng.normal(0, 1.2))))
+        db_topic = db_criteria = "синтетическая тема"
+        print(DEMO_WARNING)
+    else:
+        all_rows = read_rows(args.data)
+        db_topic, db_criteria, db_topic_vec = await enrich_rows_from_db(all_rows, args.project_id)
+        topic_text = args.topic or db_topic or next((str(row.get("topic") or "") for row in all_rows if row.get("topic")), "")
+        if not topic_text and db_topic_vec is None:
+            raise ValueError("Для topic baseline укажите --topic, поле topic в данных или доступ к БД проекта")
+        criteria_text = db_criteria or next((str(row.get("interest_criteria") or "") for row in all_rows if row.get("interest_criteria")), "")
+        all_vectors, emb_topic, _ = await embed_real(all_rows, topic_text or "новости", criteria_text or topic_text or "новости", args.provider)
+        topic_vec = db_topic_vec if db_topic_vec is not None and db_topic_vec.shape == emb_topic.shape else emb_topic
+
+    has_splits = any(r.get("split") in {"dev", "test"} for r in all_rows)
+    if has_splits:
+        dev_indices = [i for i, r in enumerate(all_rows) if r.get("split") == "dev"]
+        test_indices = [i for i, r in enumerate(all_rows) if r.get("split") == "test"]
+    else:
+        dev_indices, test_indices = grouped_temporal_split(all_rows, args.test_frac)
+
+    dev_rows = [all_rows[i] for i in dev_indices]
+    test_rows = [all_rows[i] for i in test_indices]
+    dev_vectors = all_vectors[dev_indices]
+    test_vectors = all_vectors[test_indices]
+
+    taste_model.assert_no_leakage(dev_rows, test_rows)
+    if len(dev_rows) < 20 or len(test_rows) < 20:
+        raise ValueError("В выборках dev и test должно быть не менее 20 строк в каждой")
+
+    if args.llm_scores:
+        llm_all = load_llm_scores(args.llm_scores, all_rows)
+        for i, val in enumerate(llm_all):
+            all_rows[i]["llm_score"] = float(val)
+    elif args.run_llm:
+        llm_all = await run_llm(all_rows, db_topic or "новости", db_criteria or "новости", args.provider)
+        for i, val in enumerate(llm_all):
+            all_rows[i]["llm_score"] = float(val)
+
+    # Обучение модели вкуса СТРОГО на dev
+    dev_llm_scores = {
+        i: float(r["llm_score"])
+        for i, r in enumerate(dev_rows)
+        if r.get("llm_score") not in {None, ""}
+    }
+    state = taste_model.fit_taste_model(dev_rows, dev_vectors, llm_scores=dev_llm_scores or None, seed=args.seed)
+
+    combined_rows = dev_rows + test_rows
+    combined_vectors = np.vstack([dev_vectors, test_vectors])
+    taste_all, hybrid_all = compute_hybrid_series(combined_rows, combined_vectors, state)
+
+    n_dev = len(dev_rows)
+    train_scores_map: dict[str, np.ndarray] = {
+        "hybrid": hybrid_all[:n_dev],
+        "taste_model": taste_all[:n_dev],
+        "nws": nws_scores(dev_rows),
+        "topic": topic_scores(dev_vectors, topic_vec),
+    }
+    test_scores_map: dict[str, np.ndarray] = {
+        "hybrid": hybrid_all[n_dev:],
+        "taste_model": taste_all[n_dev:],
+        "nws": nws_scores(test_rows),
+        "topic": topic_scores(test_vectors, topic_vec),
+    }
+    if all(r.get("llm_score") not in {None, ""} for r in test_rows):
+        train_scores_map["llm"] = np.asarray(
+            [float(r["llm_score"]) if r.get("llm_score") not in {None, ""} else 5.0 for r in dev_rows],
+            dtype=float,
+        )
+        test_scores_map["llm"] = np.asarray([float(r["llm_score"]) for r in test_rows], dtype=float)
+
+    y_dev = np.asarray([r["label"] for r in dev_rows], dtype=int)
+    y_test = np.asarray([r["label"] for r in test_rows], dtype=int)
+    hybrid_train_cov = float((train_scores_map["hybrid"] >= 8.0).mean())
+
+    methods: dict[str, dict] = {}
+    curves: dict[str, dict] = {}
+    scores_out: dict[str, np.ndarray] = {}
+    method_order = ("hybrid", "llm", "taste_model", "nws", "topic")
+    for offset, name in enumerate(method_order):
+        if name not in test_scores_map:
+            methods[name] = {"status": "н/д", "reason": "Нет реальных LLM-оценок"}
+            continue
+        same_thresh = 8.0 if name == "hybrid" else coverage_threshold(train_scores_map[name], hybrid_train_cov)
+        scores_out[name] = test_scores_map[name]
+        res, curve = evaluate_with_bootstrap(y_test, test_scores_map[name], same_thresh, args.seed + 300 + offset)
+        if name in {"hybrid", "taste_model"}:
+            res["stage"] = state["stage"]
+            res["blend_weight"] = state["blend_weight"]
+            res["C"] = state.get("C")
+            res["thresholds_allowed"] = interest.thresholds_allowed(state)
+        if name == "hybrid":
+            raw_test_llm = test_scores_map.get("llm", np.full(len(test_rows), 5.0))
+            res.update(measure_taste_resources(state, test_vectors, raw_test_llm))
+        methods[name] = res
+        curves[name] = curve
+
+    scored_cases = []
+    for name in CASE_NAMES:
+        matches = [i for i, r in enumerate(combined_rows) if name.casefold() in r["title"].casefold()]
+        if matches:
+            scored_cases.append({"name": name, "score": float(hybrid_all[matches[0]])})
+        else:
+            scored_cases.append({"name": name, "score": None})
+
+    cv_info = (state.get("metrics") or {}).get("cv") or {}
+    report = {
+        "evaluation_type": "отложенная выборка test (однократный финальный прогон, модель зафиксирована на dev)",
+        "parameters": {
+            "data": args.data,
+            "synthetic": args.synthetic,
+            "seed": args.seed,
+            "bootstrap_rounds": BOOTSTRAP_ROUNDS,
+            "latency_runs": LATENCY_RUNS,
+            "split": "strict temporal holdout (dev -> test) without cluster_id or event_group overlap",
+        },
+        "warning": DEMO_WARNING if args.synthetic else None,
+        "n_rows": len(combined_rows),
+        "n_train": len(dev_rows),
+        "n_train_positives": int(y_dev.sum()),
+        "train_positive_rate": round(float(y_dev.mean()), 4),
+        "n_test": len(test_rows),
+        "n_test_positives": int(y_test.sum()),
+        "test_positive_rate": round(float(y_test.mean()), 4),
+        "hybrid_train_coverage_at_8": hybrid_train_cov,
+        "taste_model_dev_cv": {
+            "stage": state["stage"],
+            "C": state.get("C"),
+            "blend_weight": state["blend_weight"],
+            "cv_roc_auc": cv_info.get("roc_auc"),
+            "cv_roc_auc_ci95": cv_info.get("roc_auc_ci"),
+            "cv_pr_auc": cv_info.get("pr_auc"),
+            "cv_pr_auc_ci95": cv_info.get("pr_auc_ci"),
+            "thresholds_allowed": interest.thresholds_allowed(state),
+            "state_bytes": serialized_state_size(state),
+        },
+        "memory_measurement": "rss_peak_mb — пиковый прирост Python-аллокаций по tracemalloc, не RSS всего процесса",
+        "methods": methods,
+        "illustrative_cases": scored_cases,
+        "case_note": "Именованные кейсы только иллюстрируют ось решения.",
+    }
+    args.out.mkdir(parents=True, exist_ok=True)
+    (args.out / "metrics.json").write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    print(f"Отложенная выборка test: dev={len(dev_rows)} (позитивов={int(y_dev.sum())}), "
+          f"test={len(test_rows)} (позитивов={int(y_test.sum())}, доля={y_test.mean():.4f}).")
+    print_table(methods)
+    if not args.no_figures:
+        if make_figures(report, y_test, scores_out, curves, state, args.out, args.synthetic):
+            print(f"Графики сохранены в {args.out}")
+    print(f"Метрики сохранены: {args.out / 'metrics.json'}")
+
+
 async def run(args: argparse.Namespace) -> None:
     if getattr(args, "baselines", False):
         await run_baselines(args)
+        return
+    if getattr(args, "final", False):
+        await run_final(args)
         return
     if not 0.05 <= args.test_frac <= 0.5:
         raise ValueError("--test-frac должен быть от 0.05 до 0.5")
@@ -800,6 +1064,7 @@ def main() -> None:
     source.add_argument("--data", help="CSV/JSONL с title, label, source_kind и признаками; «-» для stdin")
     source.add_argument("--synthetic", action="store_true", help="детерминированный демонстрационный набор")
     parser.add_argument("--baselines", action="store_true", help="Шаг 1: оценка бейзлайнов (topic, NWS, LLM) только на dev")
+    parser.add_argument("--final", action="store_true", help="Шаг 5: однократная финальная оценка на отложенном test")
     parser.add_argument("--project-id", type=int, default=1, help="ID проекта в БД для подгрузки темы и оценок")
     parser.add_argument("--test-frac", type=float, default=0.2)
     parser.add_argument("--labeled-test", type=Path, help="размеченный вручную тестовый JSONL/CSV (обучение только на более ранних данных)")
@@ -815,7 +1080,7 @@ def main() -> None:
     args = parser.parse_args()
     if not args.data and not args.synthetic:
         default_csv = Path("sample_data/labeling_project1_labeled.csv")
-        if args.baselines and default_csv.is_file():
+        if (args.baselines or args.final) and default_csv.is_file():
             args.data = str(default_csv)
         else:
             parser.error("Укажите --data или --synthetic")
