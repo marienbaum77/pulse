@@ -1237,7 +1237,13 @@ async def train_editorial_model(payload: dict) -> None:
             raise jobs.Retry(5)
         try:
             await sync_examples(project_id)
-            state = await train_project(project_id)
+            project = await db.fetchone("SELECT interest_mode FROM projects WHERE id = %s", (project_id,))
+            from . import interest, taste_model
+
+            if interest.hybrid_enabled(project):
+                state = await taste_model.train_taste_project(project_id)
+            else:
+                state = await train_project(project_id)
             log.info("editorial model for project %s trained: %s", project_id, state["stage"])
         except ValueError as e:
             log.info("editorial model for project %s not trained: %s", project_id, e)

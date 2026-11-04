@@ -448,3 +448,55 @@ async def test_temporal_splits_and_sync_use_decided_at_instead_of_created_at():
         assert row["meta"].get("decided_at") is not None
         assert row["meta"]["decided_at"].startswith("2026-01-20T15:30:00")
 
+
+def test_taste_model_leakage_reproducibility_and_untrained_threshold():
+    from app.pipeline import taste_model as tm
+
+    # 1. Проверка нулевого пересечения dev и test по cluster_id и event_group
+    dev_rows = [
+        {"cluster_id": 100 + i, "event_group": f"evt_{i // 2}", "label": 1 if i < 20 else 0,
+         "published_at": f"2026-01-{(i % 28) + 1:02d}T12:00:00+00:00", "meta": {"vector_source": "title"}}
+        for i in range(60)
+    ]
+    test_rows = [
+        {"cluster_id": 500 + i, "event_group": f"evt_test_{i}", "label": i % 2}
+        for i in range(25)
+    ]
+    tm.assert_no_leakage(dev_rows, test_rows)
+    with pytest.raises(AssertionError):
+        tm.assert_no_leakage(dev_rows, [{"cluster_id": 999, "event_group": "evt_0"}])
+
+    # 2. При 10 положительных примерах возвращается untrained (и гибридный скор равен rank_score, w=1)
+    rng = np.random.default_rng(42)
+    few_pos = [
+        {"cluster_id": i, "event_group": f"e_{i}", "label": 1 if i < 10 else 0, "meta": {"vector_source": "title"}}
+        for i in range(40)
+    ]
+    few_vecs = rng.normal(size=(40, 32)).astype(np.float32)
+    untrained = tm.fit_taste_model(few_pos, few_vecs, seed=42)
+    assert untrained["stage"] == "untrained"
+    assert untrained["blend_weight"] == 1.0
+    assert tm.linear_score(untrained, few_vecs[0]) is None
+    assert tm.blend_hybrid_score(7.8, 2.0, untrained) == 7.8
+
+    # 3. Повторный запуск с тем же seed даёт идентичные веса с точностью 1e-9, размер состояния <= 20 КБ
+    vecs = np.asarray([
+        rng.normal(size=64) + (1.5 if r["label"] == 1 else -1.5) * np.eye(1, 64, 0).ravel()
+        for r in dev_rows
+    ], dtype=np.float32)
+    state1 = tm.fit_taste_model(dev_rows, vecs, seed=42)
+    state2 = tm.fit_taste_model(dev_rows, vecs, seed=42)
+    assert state1["stage"] == "trained"
+    assert tm.serialized_state_size(state1) <= tm.MAX_STATE_BYTES
+    assert abs(state1["b"] - state2["b"]) < 1e-9
+    assert np.max(np.abs(np.asarray(state1["w"]) - np.asarray(state2["w"]))) < 1e-9
+
+    # 4. Рантайм-скоринг работает на numpy и возвращает None при окне < 20
+    z_pos = tm.linear_score(state1, vecs[0])
+    z_neg = tm.linear_score(state1, vecs[-1])
+    assert z_pos is not None and z_neg is not None and z_pos > z_neg
+    assert tm.taste_percentile(z_pos, [0.0] * 15) is None
+    pct = tm.taste_percentile(z_pos, state1["window_z"])
+    assert pct is not None and 0.0 <= pct <= 10.0
+
+
