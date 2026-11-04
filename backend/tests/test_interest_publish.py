@@ -376,3 +376,40 @@ async def test_hybrid_mode_few_shot_excludes_future_and_duplicates_and_keeps_raw
     assert saved["interest_model"] == "hybrid:v1"
     assert saved["interest_rank"] is not None and 4.0 <= float(saved["interest_rank"]) <= 6.0
 
+
+async def test_hybrid_mode_blocks_instant_and_single_thresholds_until_trained_with_roc_auc_ci_above_half():
+    pid = await _pipeline()
+    row = await db.fetchone(
+        "SELECT id FROM clusters WHERE project_id = %s AND state = 'open' AND mode = 'news' AND item_count >= 2 ORDER BY id LIMIT 1",
+        (pid,),
+    )
+    single = await db.fetchone(
+        "SELECT id FROM clusters WHERE project_id = %s AND state = 'open' AND mode = 'news' AND item_count = 1 ORDER BY id LIMIT 1",
+        (pid,),
+    )
+    await db.execute("UPDATE clusters SET interest = 9, interest_items = item_count WHERE id = ANY(%s)", ([row["id"], single["id"]],))
+    await db.execute(
+        "UPDATE projects SET interest_mode = 'hybrid', instant_interest = 6, single_min_interest = 6 WHERE id = %s",
+        (pid,),
+    )
+    blocked_states = (
+        None,
+        {"stage": "untrained"},
+        {"stage": "trained", "metrics": {"cv": {"roc_auc_ci": [0.49, 0.82]}}},
+    )
+    for state in blocked_states:
+        await db.execute("UPDATE projects SET editorial_model_state = %s WHERE id = %s", (Jsonb(state) if state else None, pid))
+        project = await get_project(pid)
+        assert not interest.thresholds_allowed(project)
+        assert await queue_instant(project) == []
+        assert single["id"] not in _ids(await select_clusters(project, 100))
+        assert single["id"] in _ids(await select_clusters(project, 100, for_rating=True))
+
+    ready_state = {"stage": "trained", "blend_weight": 0.7, "metrics": {"cv": {"roc_auc_ci": [0.58, 0.85]}}}
+    await db.execute("UPDATE projects SET editorial_model_state = %s WHERE id = %s", (Jsonb(ready_state), pid))
+    project = await get_project(pid)
+    assert interest.thresholds_allowed(project)
+    assert single["id"] in _ids(await select_clusters(project, 100))
+    assert set(await queue_instant(project)) == {row["id"], single["id"]}
+
+

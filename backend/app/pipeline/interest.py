@@ -403,12 +403,20 @@ async def rank_by_interest(project: dict, provider, candidates: list[dict], limi
     window = await fetch_rank_window(project["id"], model_tag)
     if len(window) < RANK_WINDOW_MIN and len(rated) >= RANK_WINDOW_MIN:
         window = list(rated.values())[:RANK_WINDOW_LIMIT]
-    rank_scores: dict[int, float] = {}
+    from . import taste_model
+
+    taste_pcts = await taste_model.score_candidates_taste(project, list(rated))
+    state = project.get("editorial_model_state") or {}
+    hybrid_scores: dict[int, float] = {}
     for c in candidates:
         cid = c["id"]
         if cid in rated:
             r_score = compute_rank_score(rated[cid], window)
-            rank_scores[cid] = r_score
+            t_pct = taste_pcts.get(cid)
+            h_score = taste_model.blend_hybrid_score(r_score, t_pct, state)
             c["interest_rank"] = r_score
-            await db.execute("UPDATE clusters SET interest_rank = %s WHERE id = %s", (r_score, cid))
-    return sorted(candidates, key=lambda c: (-rank_scores.get(c["id"], 5.0), order[c["id"]]))[:limit]
+            c["taste_percentile"] = t_pct
+            c["hybrid_score"] = h_score
+            hybrid_scores[cid] = h_score
+            await db.execute("UPDATE clusters SET interest_rank = %s WHERE id = %s", (h_score, cid))
+    return sorted(candidates, key=lambda c: (-hybrid_scores.get(c["id"], 5.0), order[c["id"]]))[:limit]

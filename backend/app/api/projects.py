@@ -180,11 +180,15 @@ async def _editorial_state(pid: int) -> dict:
     state = row["editorial_model_state"] or {}
     metrics = state.get("metrics") or {}
     cv = metrics.get("cv") or {}
-    ready = bool(state.get("stage") == "AB" and state.get("t8") is not None)
+    from ..pipeline import interest
+
+    ready = interest.thresholds_allowed(row)
+    ab_ready = bool(state.get("stage") == "AB" and state.get("t8") is not None)
     return {"stage": state.get("stage", "untrained"),
             "interest_mode": row.get("interest_mode") or "llm",
+            "blend_weight": state.get("blend_weight", 1.0 if state.get("stage", "untrained") == "untrained" else 0.7),
             "thresholds_ready": ready,
-            "recommend_local": bool(ready and (row.get("interest_mode") or "llm") != "local"),
+            "recommend_local": bool(ab_ready and (row.get("interest_mode") or "llm") != "local"),
             "metrics_status": cv.get("metrics_status") or metrics.get("metrics_status", "н/д, недостаточно данных"),
             "pr_auc": cv.get("pr_auc") if cv else metrics.get("pr_auc"),
             "pr_auc_ci": cv.get("pr_auc_ci") if cv else metrics.get("pr_auc_ci"),

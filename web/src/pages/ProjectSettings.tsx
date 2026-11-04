@@ -18,7 +18,7 @@ const BLANK: ProjectInput = {
 const toInput = (p: Project): ProjectInput => { const { id: _id, prompt_version: _v, topic_aspects_auto: _a, ...rest } = p; return rest; };
 
 type EditorialState = {
-  stage: string; interest_mode?: "llm" | "local"; thresholds_ready?: boolean; recommend_local?: boolean; metrics_status?: string;
+  stage: string; interest_mode?: "llm" | "hybrid" | "local"; blend_weight?: number; thresholds_ready?: boolean; recommend_local?: boolean; metrics_status?: string;
   pr_auc: number | null; pr_auc_ci?: [number, number] | null;
   roc_auc: number | null; roc_auc_ci?: [number, number] | null;
   positive_rate: number | null; positive_rate_ci?: [number, number] | null;
@@ -189,9 +189,10 @@ export default function ProjectSettings() {
         </Section>
 
         <Section title="Редакционная модель">
-          <Field label="Режим оценки интересности" hint="Языковая модель рекомендуется новым проектам. Переключайте на локальную модель, когда накопится достаточно примеров и модель достигнет стадии AB.">
-            <select className="field max-w-[420px]" value={f.interest_mode ?? "llm"} onChange={(e) => set("interest_mode", e.target.value as "llm" | "local")} disabled={ro}>
+          <Field label="Режим оценки интересности" hint="По умолчанию используется LLM-судья. В гибридном режиме LLM-судья дополняется примерами решений редактора (few-shot), ранговой нормировкой по окну и лёгкой моделью вкуса для сортировки сюжетов.">
+            <select className="field max-w-[420px]" value={f.interest_mode ?? "llm"} onChange={(e) => set("interest_mode", e.target.value as "llm" | "hybrid" | "local")} disabled={ro}>
               <option value="llm">Языковая модель (LLM-судья, по умолчанию)</option>
+              <option value="hybrid">Гибридный (LLM-судья + ранговое окно и модель вкуса)</option>
               <option value="local">Локальная редакционная модель</option>
             </select>
           </Field>
@@ -202,8 +203,14 @@ export default function ProjectSettings() {
           {!creating && (
             <div className="rule rounded-lg p-4 space-y-3">
               <div className="text-sm">
-                Стадия: <b>{editorial.data?.stage === "AB" ? "вкус и признаки сюжета" : editorial.data?.stage === "A_only" ? "только вкус, оценка не выше 7" : "модель ещё не обучена"}</b>
+                Стадия: <b>{editorial.data?.stage === "trained" ? `обучена (модель вкуса LogReg, вес LLM w=${(editorial.data.blend_weight ?? 0.7).toFixed(1)})` : editorial.data?.stage === "AB" ? "вкус и признаки сюжета" : editorial.data?.stage === "A_only" ? "только вкус, оценка не выше 7" : "модель ещё не обучена"}</b>
                 {editorial.data?.trained_at && <span className="block hint mt-1">Обучена: {new Date(editorial.data.trained_at).toLocaleString("ru-RU")}</span>}
+              </div>
+              <div className="text-sm">
+                Накоплено примеров по классам: <b className="num">{editorial.data?.n_pos ?? 0}</b> одобренных / <b className="num">{editorial.data?.n_neg ?? 0}</b> отклонённых (нужно не менее 15 примеров каждого класса).
+              </div>
+              <div className="text-sm">
+                Использование оценки: <b>{(f.interest_mode ?? "llm") === "llm" ? "пороги публикации и сортировка по оценке LLM" : editorial.data?.thresholds_ready ? "разрешена для порогов публикации и слотов (проверка порога по сырой оценке LLM, сортировка по гибридному рангу)" : "только для сортировки сюжетов (пороги автопубликации и слотов заблокированы до обучения модели и подтверждения нижней границы 95% ДИ ROC-AUC > 0.5)"}</b>
               </div>
               {editorial.data?.recommend_local && (f.interest_mode ?? "llm") === "llm" && (
                 <div className="text-sm">
@@ -211,8 +218,8 @@ export default function ProjectSettings() {
                   {!ro && <button type="button" className="underline" onClick={() => set("interest_mode", "local")}>Выбрать локальный режим</button>}
                 </div>
               )}
-              {(f.interest_mode ?? "llm") === "local" && !editorial.data?.thresholds_ready && (
-                <p className="hint">Автопубликация и пороги слотов в локальном режиме заблокированы до стадии AB и калибровки порога 8+: сейчас оценка используется только для сортировки сюжетов.</p>
+              {((f.interest_mode ?? "llm") === "local" || (f.interest_mode ?? "llm") === "hybrid") && !editorial.data?.thresholds_ready && (
+                <p className="hint">Автопубликация и пороги слотов в выбранном режиме заблокированы, пока модель не обучена и нижняя граница 95% ДИ ROC-AUC на кросс-валидации не превысит 0.5: сейчас оценка используется только для сортировки сюжетов.</p>
               )}
               {editorial.data && editorial.data.stage !== "untrained" && (
                 <div className="space-y-2 text-sm">
