@@ -1758,15 +1758,15 @@
     "semantic_hash": ""
   },
   "backend/app/pipeline/editorial_model.py": {
-    "mtime": 1793778130.3153799,
-    "seen": 1793782538.7870615,
-    "ast_hash": "b32abf638e651c0fc07628bdf47efd9d",
+    "mtime": 1793783788.8678155,
+    "seen": 1793783832.939412,
+    "ast_hash": "b62036f2d999218eab43130566107a04",
     "semantic_hash": ""
   },
   "backend/tests/test_editorial_model.py": {
-    "mtime": 1793778161.9269836,
-    "seen": 1793782538.7871072,
-    "ast_hash": "34a15e78dde8ebdb6aea6d2834df5646",
+    "mtime": 1793783596.4357762,
+    "seen": 1793783832.9394572,
+    "ast_hash": "374d77a819c464bfe6ecd40f0d607d46",
     "semantic_hash": ""
   },
   "backend/tests/test_editorial_integration.py": {
@@ -1776,9 +1776,9 @@
     "semantic_hash": ""
   },
   "backend/scripts/eval_editorial_model.py": {
-    "mtime": 1793782372.194176,
-    "seen": 1793782538.7870865,
-    "ast_hash": "605a60aae5424c75a75d7603bbd8b649",
+    "mtime": 1793783649.0570498,
+    "seen": 1793783832.9394374,
+    "ast_hash": "2b4e740f1f9e329900af17da036f416e",
     "semantic_hash": ""
   },
   "backend/scripts/export_editorial_examples.py": {
@@ -1842,9 +1842,9 @@
     "semantic_hash": ""
   },
   "backend/app/pipeline/taste_model.py": {
-    "mtime": 1793782360.0990758,
-    "seen": 1793782538.787075,
-    "ast_hash": "4882628fc16d0381d30218147453bc01",
+    "mtime": 1793783785.2815487,
+    "seen": 1793783832.939426,
+    "ast_hash": "ac1b0d1f51ff037878f5f3a1b4c3178a",
     "semantic_hash": ""
   }
 }

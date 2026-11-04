@@ -11,10 +11,92 @@ from psycopg.types.json import Jsonb
 from .. import db
 from ..providers import get_provider
 from ..textutil import utcnow
-from .editorial_model import average_precision, bootstrap_metrics, roc_auc
 from .interest import compute_rank_score
 
 log = logging.getLogger("pulse.taste_model")
+
+
+def average_precision(y, scores) -> float:
+    """Вычисляет Average Precision (PR-AUC) без scikit-learn."""
+    y = np.asarray(y, dtype=int)
+    order = np.argsort(-np.asarray(scores, dtype=float), kind="stable")
+    positives = int(y.sum())
+    if not positives:
+        return 0.0
+    hits = 0
+    total = 0.0
+    for rank, idx in enumerate(order, 1):
+        if y[idx]:
+            hits += 1
+            total += hits / rank
+    return total / positives
+
+
+def roc_auc(y, scores) -> float:
+    """Вычисляет ROC-AUC без scikit-learn."""
+    y = np.asarray(y, dtype=int)
+    n_pos, n_neg = int(y.sum()), int((1 - y).sum())
+    if not n_pos or not n_neg:
+        return 0.0
+    order = np.argsort(np.asarray(scores), kind="stable")
+    ranks = np.empty(len(y), dtype=float)
+    sorted_scores = np.asarray(scores)[order]
+    start = 0
+    while start < len(y):
+        end = start + 1
+        while end < len(y) and sorted_scores[end] == sorted_scores[start]:
+            end += 1
+        ranks[order[start:end]] = (start + 1 + end) / 2
+        start = end
+    return (float(ranks[y == 1].sum()) - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg)
+
+
+def precision_at_k(y, scores, k: int = 5) -> float:
+    """Вычисляет Precision@k."""
+    y = np.asarray(y, dtype=int)
+    if not len(y) or k <= 0:
+        return 0.0
+    order = np.argsort(-np.asarray(scores, dtype=float), kind="stable")
+    return float(y[order[:min(k, len(y))]].mean())
+
+
+def bootstrap_metrics(y, scores, *, k: int = 5, rounds: int = 1000, seed: int = 17) -> dict:
+    """Оценивает доверительные интервалы метрик методом bootstrap (1000 итераций)."""
+    y = np.asarray(y, dtype=int)
+    scores = np.asarray(scores, dtype=float)
+    pos_rate = float(y.mean()) if len(y) else None
+    if len(y) < 20 or len(np.unique(y)) < 2:
+        return {
+            "metrics_status": "н/д, недостаточно данных",
+            "pr_auc": None, "pr_auc_ci": None,
+            "roc_auc": None, "roc_auc_ci": None,
+            "positive_rate": pos_rate, "positive_rate_ci": None,
+            "precision_at_5": None, "precision_at_5_ci": None,
+            "precision_at_10": None, "precision_at_10_ci": None,
+        }
+    rng = np.random.default_rng(seed)
+    pr_vals, roc_vals, pos_vals, p5_vals, p10_vals = [], [], [], [], []
+    for _ in range(rounds):
+        idx = rng.integers(0, len(y), len(y))
+        sy, ss = y[idx], scores[idx]
+        pos_vals.append(float(sy.mean()))
+        p5_vals.append(precision_at_k(sy, ss, 5))
+        p10_vals.append(precision_at_k(sy, ss, 10))
+        if len(np.unique(sy)) == 2:
+            pr_vals.append(average_precision(sy, ss))
+            roc_vals.append(roc_auc(sy, ss))
+
+    def ci(vals: list[float]) -> list[float] | None:
+        return [float(v) for v in np.percentile(vals, [2.5, 97.5])] if vals else None
+
+    return {
+        "metrics_status": "ok",
+        "pr_auc": average_precision(y, scores), "pr_auc_ci": ci(pr_vals),
+        "roc_auc": roc_auc(y, scores), "roc_auc_ci": ci(roc_vals),
+        "positive_rate": pos_rate, "positive_rate_ci": ci(pos_vals),
+        "precision_at_5": precision_at_k(y, scores, 5), "precision_at_5_ci": ci(p5_vals),
+        "precision_at_10": precision_at_k(y, scores, 10), "precision_at_10_ci": ci(p10_vals),
+    }
 
 MIN_CLASS_EXAMPLES = 15
 MAX_STATE_BYTES = 20_000
@@ -138,7 +220,7 @@ def _compact_state(state: dict) -> dict:
 
 
 def serialized_state_size(state: dict) -> int:
-    return len(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    return len(json.dumps(_compact_state(state), ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
 
 
 def fit_taste_model(

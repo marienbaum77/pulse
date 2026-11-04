@@ -21,8 +21,8 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.pipeline.editorial_model import FEATURE_NAMES, anchor_features, score_features, serialized_state_size, train_model  # noqa: E402
-from app.pipeline.editorial_model import FEATURE_LABELS, average_precision, roc_auc  # noqa: E402
+from app.pipeline.editorial_model import FEATURE_LABELS, FEATURE_NAMES, anchor_features  # noqa: E402
+from app.pipeline.taste_model import average_precision, roc_auc, serialized_state_size  # noqa: E402
 from app.pipeline import interest, scoring, taste_model  # noqa: E402
 
 BOOTSTRAP_ROUNDS = 1000
@@ -264,15 +264,13 @@ def feature_row(row: dict, vector: np.ndarray, criteria: np.ndarray) -> dict:
 
 
 def make_bank(rows: list[dict], vectors: np.ndarray) -> dict:
-    return {
-        "vectors": np.asarray(vectors, dtype=np.float32), "labels": [row["label"] for row in rows],
-        "source_kinds": [row["source_kind"] for row in rows], "hooks": [row["title"] for row in rows],
-        "cluster_ids": [row["cluster_id"] for row in rows],
-    }
+    return {}
 
 
 def model_scores(state: dict, bank: dict, rows: list[dict], vectors: np.ndarray, features: list[dict]) -> np.ndarray:
-    return np.asarray([score_features(state, bank, vectors[i], features[i])[0] for i in range(len(rows))], dtype=float)
+    raw = [taste_model.linear_score(state, v) for v in vectors]
+    win = state.get("window_z") or [float(x) for x in raw if x is not None]
+    return np.asarray([float(taste_model.taste_percentile(s, win) or 5.0) for s in raw], dtype=float)
 
 
 def nws_scores(rows: list[dict]) -> np.ndarray:
@@ -404,11 +402,13 @@ async def run_llm(rows: list[dict], topic: str, criteria: str, provider_name: st
 
 def measure_resources(state: dict, bank: dict, rows: list[dict], vectors: np.ndarray, features: list[dict]) -> dict:
     latencies = []
+    window = state.get("window_z") or [0.0] * 20
     tracemalloc.start()
     for run in range(LATENCY_RUNS):
         index = run % len(rows)
         started = time.perf_counter_ns()
-        score_features(state, bank, vectors[index], features[index])
+        z = taste_model.linear_score(state, vectors[index])
+        taste_model.taste_percentile(z, window)
         latencies.append((time.perf_counter_ns() - started) / 1_000_000)
     _, peak = tracemalloc.get_traced_memory()
     tracemalloc.stop()
@@ -416,29 +416,29 @@ def measure_resources(state: dict, bank: dict, rows: list[dict], vectors: np.nda
         "latency_median_ms": float(np.median(latencies)),
         "latency_ci95": [float(value) for value in np.percentile(latencies, [2.5, 97.5])],
         "rss_peak_mb": peak / (1024 * 1024), "tracemalloc_peak_mb": peak / (1024 * 1024),
-        "bank_bytes": int(np.asarray(bank["vectors"], dtype=np.float32).nbytes), "state_bytes": serialized_state_size(state),
+        "bank_bytes": 0, "state_bytes": serialized_state_size(state),
     }
 
 
 def illustrative_cases(state: dict, bank: dict, rows: list[dict], vectors: np.ndarray,
                        features: list[dict], synthetic: bool, seed: int) -> list[dict]:
     cases = []
+    window = state.get("window_z") or [0.0] * 20
     for position, name in enumerate(CASE_NAMES):
         matches = [i for i, row in enumerate(rows) if name.casefold() in row["title"].casefold()]
         if matches:
             index = matches[0]
-            vector, feats = vectors[index], features[index]
+            vector = vectors[index]
         elif synthetic:
             rng = np.random.default_rng(seed + 1000 + position)
             vector = rng.normal(0, 1, vectors.shape[1]).astype(np.float32)
             vector[0] = 2.0 if position in {0, 1, 4} else -2.0
-            row = {"title": name, "source_count": 2, "recent_items": 1, "topic_fit": 0.6}
-            feats = feature_row(row, vector, np.asarray(state.get("criteria_vector") or vector))
         else:
             cases.append({"name": name, "score": None})
             continue
-        score, _ = score_features(state, bank, vector, feats)
-        cases.append({"name": name, "score": float(score)})
+        z = taste_model.linear_score(state, vector)
+        score = taste_model.taste_percentile(z, window) if z is not None else None
+        cases.append({"name": name, "score": float(score) if score is not None else None})
     return cases
 
 
@@ -988,13 +988,9 @@ async def run(args: argparse.Namespace) -> None:
     methods: dict[str, dict] = {}
     states: dict[str, dict] = {}
 
-    variants = [("proposed", None)] + [(name, name) for name in args.ablate]
+    variants = [("proposed", None)]
     for offset, (name, ablation) in enumerate(variants):
-        feature_rows = {
-            local: dict(train_features[local]) for local, row in enumerate(train_rows)
-            if not row["source_kind"].startswith("reference_") or row.get("cluster_id") is not None
-        }
-        state = train_model(train_rows, train_vectors, feature_rows, criteria, ablate=ablation)
+        state = taste_model.fit_taste_model(train_rows, train_vectors, seed=args.seed)
         states[name] = state
         train_score = model_scores(state, bank, train_rows, train_vectors, train_features)
         test_score = model_scores(state, bank, test_rows, test_vectors, test_features)
