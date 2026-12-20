@@ -1,0 +1,138 @@
+{
+  "data": "sample_data/demo_news_hard.jsonl",
+  "dataset_note": "Синтетический демонстрационный корпус (62 материала, 19 событий); не заменяет оценку на реальном размеченном потоке.",
+  "n": 62,
+  "true_events": 19,
+  "provider": "stub",
+  "model": null,
+  "embed_info": {
+    "embed_mode": "prod_250",
+    "lead_chars": 250,
+    "items_per_sec": 8255.22
+  },
+  "strict_guards": false,
+  "window_hours": 48,
+  "split": {
+    "method": "chronological_event_grouped",
+    "dev_n": 28,
+    "test_n": 34,
+    "dev_events": 9,
+    "test_events": 10,
+    "dev_multi_events": 4,
+    "test_multi_events": 5,
+    "shared_events": 0,
+    "dev_event_names": [
+      "aerocloud",
+      "noise-2",
+      "noise-3",
+      "noise-4",
+      "noise-7",
+      "noise-9",
+      "polardb",
+      "vesta",
+      "zenit"
+    ],
+    "test_event_names": [
+      "aerocloud-price",
+      "hackathon",
+      "karta",
+      "noise-0",
+      "noise-1",
+      "noise-5",
+      "noise-6",
+      "noise-8",
+      "pochta",
+      "tundradb"
+    ]
+  },
+  "methods": {
+    "online_prod": {
+      "threshold_from_dev": 0.3,
+      "dev": {
+        "bcubed_p": 1.0,
+        "bcubed_r": 0.9405,
+        "bcubed_f1": 0.9693,
+        "nmi": 0.9751,
+        "ari": 0.9447,
+        "clusters": 10
+      },
+      "test": {
+        "bcubed_p": 0.7828,
+        "bcubed_r": 0.9216,
+        "bcubed_f1": 0.8465,
+        "nmi": 0.8792,
+        "ari": 0.6329,
+        "clusters": 9
+      },
+      "all": {
+        "bcubed_p": 0.6455,
+        "bcubed_r": 0.8989,
+        "bcubed_f1": 0.7514,
+        "nmi": 0.8587,
+        "ari": 0.5894,
+        "clusters": 15
+      },
+      "dev_f1_by_threshold": {
+        "0.3": 0.9693,
+        "0.4": 0.9161,
+        "0.45": 0.8725,
+        "0.5": 0.8571,
+        "0.52": 0.8186,
+        "0.55": 0.7755,
+        "0.6": 0.7387,
+        "0.65": 0.6688,
+        "0.7": 0.6473,
+        "0.72": 0.6364,
+        "0.74": 0.6364,
+        "0.76": 0.6364,
+        "0.78": 0.6364,
+        "0.8": 0.6139,
+        "0.85": 0.5442
+      }
+    },
+    "batch_average_linkage": {
+      "threshold_from_dev": 0.3,
+      "dev": {
+        "bcubed_p": 1.0,
+        "bcubed_r": 0.9405,
+        "bcubed_f1": 0.9693,
+        "nmi": 0.9751,
+        "ari": 0.9447,
+        "clusters": 10
+      },
+      "test": {
+        "bcubed_p": 0.7828,
+        "bcubed_r": 1.0,
+        "bcubed_f1": 0.8782,
+        "nmi": 0.9059,
+        "ari": 0.6973,
+        "clusters": 8
+      },
+      "all": {
+        "bcubed_p": 0.8072,
+        "bcubed_r": 0.9344,
+        "bcubed_f1": 0.8661,
+        "nmi": 0.921,
+        "ari": 0.7316,
+        "clusters": 17
+      },
+      "dev_f1_by_threshold": {
+        "0.3": 0.9693,
+        "0.4": 0.9299,
+        "0.45": 0.9161,
+        "0.5": 0.8169,
+        "0.52": 0.7755,
+        "0.55": 0.7755,
+        "0.6": 0.6792,
+        "0.65": 0.6473,
+        "0.7": 0.6473,
+        "0.72": 0.6364,
+        "0.74": 0.6364,
+        "0.76": 0.6364,
+        "0.78": 0.5714,
+        "0.8": 0.5714,
+        "0.85": 0.5592
+      }
+    }
+  }
+}

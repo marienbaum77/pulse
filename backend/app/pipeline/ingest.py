@@ -19,7 +19,7 @@ from ..netguard import guarded_client
 from ..providers import refresh_provider
 from ..textutil import item_hash, strip_html, utcnow
 from . import connectors, media, primary_links
-from .clustering_core import unit_vector
+from .clustering_core import SAME_SOURCE_BONUS, SAME_SOURCE_MIN, unit_vector
 from .connectors import google_news
 
 log = logging.getLogger("pulse.ingest")
@@ -308,19 +308,23 @@ async def enrich_articles(payload: dict) -> None:
 async def _run_article_enrichment(source_id: int, project_id: int, include_clustered: bool) -> None:
     rows = await _claim_short_articles(source_id, include_clustered)
     semaphore = asyncio.Semaphore(ARTICLE_FETCH_CONCURRENCY)
-    project = await db.fetchone("SELECT language FROM projects WHERE id = %s", (project_id,))
+    project = await db.fetchone("SELECT language, sim_threshold FROM projects WHERE id = %s", (project_id,))
     language = project["language"] if project else "ru"
+    sim_threshold = float(project["sim_threshold"]) if project and project.get("sim_threshold") is not None else 0.72
     results = await asyncio.gather(*(_enrich_article(row, semaphore, language) for row in rows))
     clustered_articles = [(index, r["title"], r["article"]) for index, r in enumerate(results) if r["status"] == "clustered" and r["article"]]
     embeddings: dict[int, np.ndarray] = {}
+    strict_guards = False
     if clustered_articles:
         provider = await refresh_provider()
+        strict_guards = getattr(provider, "name", "stub") != "stub"
         try:
-            vectors = await provider.embed([f"{title}. {article[:1200]}" for _, title, article in clustered_articles], project_id=project_id)
+            vectors = await provider.embed([f"{title}. {article[:250]}" for _, title, article in clustered_articles], project_id=project_id)
             embeddings = {result_index: vector for (result_index, _, _), vector in zip(clustered_articles, vectors)}
         except Exception as e:
             log.warning("failed to embed fetched article batch for source %s: %s", source_id, e)
     affected_clusters: set[int] = set()
+    enriched_clustered_ids: set[int] = set()
     for result_index, r in enumerate(results):
         item_id, status, cluster_id, article, error = r["id"], r["status"], r["cluster_id"], r["article"], r["error"]
         if r["url"]:
@@ -354,16 +358,62 @@ async def _run_article_enrichment(source_id: int, project_id: int, include_clust
             )
             if status == "clustered" and cluster_id is not None:
                 affected_clusters.add(int(cluster_id))
+                enriched_clustered_ids.add(int(item_id))
         else:
             await db.execute("UPDATE items SET article_content_status = 'failed', article_content_started_at = now() WHERE id = %s", (item_id,))
         if error:
             log.info("article extraction skipped for item %s: %s", item_id, error)
 
+    def _item_source_key(m: dict) -> str | None:
+        name = (m.get("publisher_name") or "").strip() or (m.get("source_name") or "").strip()
+        if name:
+            return name.casefold()
+        if m.get("source_id") is not None:
+            return f"src:{int(m['source_id'])}"
+        return None
+
     for cluster_id in affected_clusters:
-        members = await db.fetchall("SELECT embedding FROM items WHERE cluster_id = %s AND status = 'clustered' AND embedding IS NOT NULL", (cluster_id,))
+        members = await db.fetchall(
+            "SELECT i.id, i.embedding, i.source_id, i.publisher_name, s.name AS source_name "
+            "FROM items i LEFT JOIN sources s ON s.id = i.source_id "
+            "WHERE i.cluster_id = %s AND i.status = 'clustered' AND i.embedding IS NOT NULL "
+            "ORDER BY i.published_at ASC, i.id ASC",
+            (cluster_id,),
+        )
+        detached = False
+        if len(members) > 1:
+            kept = list(members)
+            for m in members:
+                if int(m["id"]) not in enriched_clustered_ids or len(kept) <= 1:
+                    continue
+                others = [o for o in kept if int(o["id"]) != int(m["id"])]
+                other_centroid = unit_vector(np.mean([unit_vector(o["embedding"]) for o in others], axis=0))
+                sim = float(unit_vector(m["embedding"]) @ other_centroid)
+                sk = _item_source_key(m)
+                same_src = bool(sk and any(_item_source_key(o) == sk for o in others))
+                too_far = sim < sim_threshold - 0.05
+                same_src_drift = strict_guards and same_src and sim < max(sim_threshold + SAME_SOURCE_BONUS, SAME_SOURCE_MIN)
+                if too_far or same_src_drift:
+                    await db.execute("UPDATE items SET status = 'embedded', cluster_id = NULL WHERE id = %s", (m["id"],))
+                    kept = others
+                    detached = True
+            members = kept
         if members:
             centroid = np.mean([unit_vector(row["embedding"]) for row in members], axis=0)
             await db.execute("UPDATE clusters SET centroid = %s WHERE id = %s", (centroid, cluster_id))
+            if detached:
+                await db.execute(
+                    "UPDATE clusters c SET item_count = s.n, source_count = GREATEST(s.sc, 1), first_seen = s.f, last_seen = s.l, "
+                    "title = COALESCE((SELECT i.title FROM items i WHERE i.cluster_id = c.id AND i.status = 'clustered' "
+                    "ORDER BY i.embedding <=> c.centroid LIMIT 1), c.title) "
+                    "FROM (SELECT i.cluster_id, count(*) AS n, "
+                    "count(DISTINCT COALESCE(NULLIF(i.publisher_name, ''), s.name, 'Источник')) AS sc, "
+                    "min(i.published_at) AS f, max(i.published_at) AS l "
+                    "FROM items i LEFT JOIN sources s ON s.id = i.source_id "
+                    "WHERE i.cluster_id = %s AND i.status IN ('clustered', 'duplicate') GROUP BY i.cluster_id) s "
+                    "WHERE c.id = s.cluster_id",
+                    (cluster_id,),
+                )
 
     status_filter = "i.status = 'new'" if not include_clustered else f"i.status IN ('new','clustered') AND (i.status = 'new' OR EXISTS (SELECT 1 FROM clusters c WHERE c.id = i.cluster_id AND c.state IN {ENRICHABLE_CLUSTER_STATES}))"
     pending = await db.fetchone(

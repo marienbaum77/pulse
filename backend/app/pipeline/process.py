@@ -1,7 +1,9 @@
 """Обработка проекта: эмбеддинги → инкрементальная кластеризация → скоринг NWS."""
+from collections import defaultdict
+from datetime import timedelta
 import logging
 import re
-from datetime import timedelta
+import time
 
 import numpy as np
 from psycopg.types.json import Jsonb
@@ -13,23 +15,47 @@ from ..textutil import utcnow
 from .ingest import NEEDS_CONTENT_SQL
 from . import minhash as minhash_mod
 from . import scoring
-from . import aspects as aspects_mod
 from . import interest as interest_mod
-from .clustering_core import Cluster, OnlineClusterer, unit_vector
+from .clustering_core import MAX_REPRESENTATIVES, Cluster, OnlineClusterer, unit_vector
 
 log = logging.getLogger("pulse.process")
 DUP_SIM = 0.985  # сходство, выше которого материал считается почти-дубликатом уже принятого
 SEARCH_SIM_THRESHOLD = 0.84
 # В curated-режиме сюжет — это один материал и его пересказы; тематически близкие видео остаются отдельными кандидатами.
 CURATED_SIM_THRESHOLD = 0.88
+EMBED_BATCH_SIZE = 24
+
+
+def _source_key(publisher_name: str | None, source_name: str | None, source_id: int | None) -> str | None:
+    name = (publisher_name or "").strip() or (source_name or "").strip()
+    if name:
+        return name.casefold()
+    if source_id is not None:
+        return f"src:{int(source_id)}"
+    return None
+
+
+async def set_pipeline_progress(project_id: int, stage: str, **extra) -> None:
+    """Сохраняет текущий этап конвейера в kv и рассылает SSE-событие."""
+    payload = {"stage": stage, "updated_at": utcnow().isoformat(), **extra}
+    if db.pool is not None:
+        try:
+            await db.execute(
+                "INSERT INTO kv(key, value, updated_at) VALUES (%s, %s, now()) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                (f"pipeline_progress:{project_id}", Jsonb(payload)),
+            )
+        except Exception:
+            log.debug("failed to store pipeline_progress for project %s", project_id, exc_info=True)
+    await events.notify("pipeline_progress", project_id=project_id, stage=stage, **extra)
 
 
 def parse_topic_aspects(topic: str) -> list[str]:
-    """Разбивает строку темы на аспекты по запятым/точкам с запятой/точкам/двоеточиям.
+    """Разбивает строку темы на подтемы по запятым, переносам строк, точкам с запятой, точкам и двоеточиям.
     Нужно, чтобы «размытая» тема из многих понятий не превращалась в один усреднённый вектор."""
     out: list[str] = []
     seen: set[str] = set()
-    for part in re.split(r"[,;.:]", topic or ""):
+    for part in re.split(r"[,;.:\n]", topic or ""):
         part = part.strip()
         key = part.casefold()
         if part and key not in seen:
@@ -39,22 +65,39 @@ def parse_topic_aspects(topic: str) -> list[str]:
 
 
 def project_topic_aspects(project: dict) -> list[str]:
-    """Явные аспекты темы из настроек проекта; если не заданы — авто-разбор строки темы."""
+    """Разбирает строку темы проекта на подтемы; если остались сохранённые topic_aspects, использует их как запасной вариант."""
+    parsed = parse_topic_aspects(project.get("topic", ""))
+    if parsed:
+        return parsed
     raw = project.get("topic_aspects") or []
     if isinstance(raw, str):
         raw = [raw]
-    aspects = [str(a).strip()[:120] for a in raw if str(a).strip()]
-    return aspects or parse_topic_aspects(project.get("topic", ""))
+    return [str(a).strip()[:120] for a in raw if str(a).strip()]
 
 
 async def load_aspect_vectors(project: dict, provider) -> np.ndarray | None:
-    """Векторы аспектов темы; None, если аспектов нет или провайдер без настоящих эмбеддингов."""
+    """Векторы аспектов темы с кешированием в kv; None, если аспектов нет или провайдер без настоящих эмбеддингов."""
     if provider.name == "stub":
         return None
     aspects = project_topic_aspects(project)
     if not aspects:
         return None
-    return await provider.embed(aspects, project_id=project["id"])
+    pid = project["id"]
+    sig = f"{provider.name}:{getattr(provider, 'embed_model', '')}"
+    cache_key = f"aspect_vectors:{pid}"
+    if db.pool is not None:
+        cached = await db.fetchone("SELECT value FROM kv WHERE key = %s", (cache_key,))
+        val = cached["value"] if cached else None
+        if isinstance(val, dict) and val.get("sig") == sig and val.get("aspects") == aspects and val.get("vectors"):
+            return np.asarray(val["vectors"], dtype=np.float32)
+    vecs = np.asarray(await provider.embed(aspects, project_id=pid), dtype=np.float32)
+    if db.pool is not None and len(vecs):
+        await db.execute(
+            "INSERT INTO kv(key, value, updated_at) VALUES (%s, %s, now()) "
+            "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+            (cache_key, Jsonb({"sig": sig, "aspects": aspects, "vectors": vecs.tolist()})),
+        )
+    return vecs
 
 
 def max_aspect_similarity(vectors: np.ndarray, aspect_vecs: np.ndarray) -> np.ndarray:
@@ -162,7 +205,9 @@ async def deduplicate_new(project: dict) -> dict[str, int]:
 
     since = utcnow() - window
     existing_rows = await db.fetchall(
-        "SELECT id, title, text, minhash, cluster_id, dup_of, embedding, title_embedding, topic_score "
+        "SELECT id, minhash, cluster_id, dup_of, "
+        "CASE WHEN minhash IS NULL THEN title ELSE '' END AS title, "
+        "CASE WHEN minhash IS NULL THEN text ELSE '' END AS text "
         "FROM items WHERE project_id = %s AND status IN ('embedded', 'clustered') AND published_at >= %s "
         "ORDER BY published_at, id",
         (pid, since),
@@ -177,7 +222,7 @@ async def deduplicate_new(project: dict) -> dict[str, int]:
         else:
             sig = minhash_mod.compute_minhash(f"{r['title']}. {r['text'][:1200]}")
             backfill_minhashes.append((sig.tobytes(), r["id"]))
-        index.insert(r["id"], sig, meta=dict(r))
+        index.insert(r["id"], sig, meta={"id": r["id"], "cluster_id": r["cluster_id"], "dup_of": r["dup_of"]})
 
     if backfill_minhashes:
         async with db.pool.connection() as conn:
@@ -202,15 +247,12 @@ async def deduplicate_new(project: dict) -> dict[str, int]:
                 parent_meta = index.get_meta(match_id) or {}
                 root_id = parent_meta.get("dup_of") or match_id
                 parent_cluster_id = parent_meta.get("cluster_id")
-                parent_emb = parent_meta.get("embedding")
-                parent_title_emb = parent_meta.get("title_embedding")
-                parent_topic_score = parent_meta.get("topic_score")
 
                 await conn.execute(
                     "UPDATE items SET status = 'duplicate', dup_of = %s, cluster_id = %s, "
-                    "embedding = %s, title_embedding = %s, topic_score = %s, minhash = %s "
+                    "embedding = NULL, title_embedding = NULL, minhash = %s "
                     "WHERE id = %s",
-                    (root_id, parent_cluster_id, parent_emb, parent_title_emb, parent_topic_score, sig_bytes, r["id"]),
+                    (root_id, parent_cluster_id, sig_bytes, r["id"]),
                 )
                 duplicates_count += 1
                 if parent_cluster_id is not None:
@@ -221,9 +263,6 @@ async def deduplicate_new(project: dict) -> dict[str, int]:
                     "id": r["id"],
                     "cluster_id": None,
                     "dup_of": None,
-                    "embedding": None,
-                    "title_embedding": None,
-                    "topic_score": None,
                 }
                 index.insert(r["id"], sig, meta=item_meta)
 
@@ -235,31 +274,69 @@ async def deduplicate_new(project: dict) -> dict[str, int]:
     return {"checked": len(new_rows), "duplicates": duplicates_count}
 
 
+_UNSET = object()
+
+
+EMBED_LEAD_CHARS = 250
+
+
+def _compact_embed_text(title: str, body: str) -> str:
+    """Компактный текст для одного эмбеддинга: заголовок + короткий лид до 250 знаков (в 3–6x быстрее 1200-значного тела)."""
+    t = (title or "").strip()
+    b = (body or "").strip()
+    if not b or b == t:
+        return t
+    return f"{t}. {b[:EMBED_LEAD_CHARS]}"
+
+
 async def embed_new(project: dict, provider) -> int:
-    """Векторы текста и заголовка для новых материалов: без них не работает кластеризация, поэтому обрабатываются все сразу.
-    Заодно считается topic_score — максимальная близость заголовка к аспектам темы."""
+    """Вычисляет один компактный вектор (заголовок + короткий лид) для новых материалов.
+    Заодно считается topic_score — максимальная близость к подтемам проекта."""
     total = 0
-    aspect_vecs = await load_aspect_vectors(project, provider)
+    pid = project["id"]
+    count_row = await db.fetchone(
+        "SELECT count(*) AS n FROM items WHERE project_id = %s AND status = 'new'",
+        (pid,),
+    )
+    total_new = int(count_row["n"]) if count_row else 0
+    embed_model = getattr(provider, "embed_model", "") or ""
+    if total_new > 0:
+        await set_pipeline_progress(pid, "embedding", done=0, total=total_new, model=embed_model)
+    started = time.monotonic()
+    aspect_vecs: object = _UNSET
     while True:
         rows = await db.fetchall(
-            "SELECT id, title, text FROM items WHERE project_id = %s AND status = 'new' ORDER BY id LIMIT 64",
-            (project["id"],),
+            "SELECT id, title, text FROM items WHERE project_id = %s AND status = 'new' ORDER BY id LIMIT %s",
+            (pid, EMBED_BATCH_SIZE),
         )
         if not rows:
             return total
-        inputs: list[str] = []
-        for row in rows:
-            inputs += [row["title"], f"{row['title']}. {row['text'][:1200]}"]
-        vecs = await provider.embed(inputs, project_id=project["id"])
-        scores = max_aspect_similarity(vecs[0::2], aspect_vecs) if aspect_vecs is not None else None
+        if aspect_vecs is _UNSET:
+            aspect_vecs = await load_aspect_vectors(project, provider)
+        inputs = [_compact_embed_text(row["title"], row["text"] or "") for row in rows]
+        vecs = np.asarray(await provider.embed(inputs, project_id=pid), dtype=np.float32)
+        scores = max_aspect_similarity(vecs, aspect_vecs) if aspect_vecs is not None else None
+        update_params = [
+            (vecs[i], vecs[i], None if scores is None else float(scores[i]), row["id"])
+            for i, row in enumerate(rows)
+        ]
         async with db.pool.connection() as conn:
-            for i, row in enumerate(rows):
-                await conn.execute(
+            async with conn.cursor() as cur:
+                await cur.executemany(
                     "UPDATE items SET title_embedding = %s, embedding = %s, status = 'embedded', topic_score = %s "
                     "WHERE id = %s AND status = 'new'",
-                    (vecs[2 * i], vecs[2 * i + 1], None if scores is None else float(scores[i]), row["id"]),
+                    update_params,
                 )
         total += len(rows)
+        elapsed = max(time.monotonic() - started, 0.01)
+        await set_pipeline_progress(
+            pid,
+            "embedding",
+            done=total,
+            total=max(total, total_new),
+            items_per_sec=round(total / elapsed, 1),
+            model=embed_model,
+        )
 
 
 # Догонка для материалов, встроенных до появления topic_score: свежие первыми — они сильнее влияют на рейтинг.
@@ -352,7 +429,7 @@ def mode_window(project: dict, mode: str) -> timedelta:
     return timedelta(hours=project["curated_window_hours"] if mode == "curated" else project["window_hours"])
 
 
-async def _cluster_mode(project: dict, mode: str, items: list[dict]) -> tuple[list[tuple[int, Cluster]], list[tuple[int, int]], list[Cluster]]:
+async def _cluster_mode(project: dict, mode: str, items: list[dict], *, strict_guards: bool = True) -> tuple[list[tuple[int, Cluster]], list[tuple[int, int]], list[Cluster]]:
     """Кластеризация материалов одного режима. В curated порог высокий: объединяются только пересказы одного
     и того же материала (видео и статья о нём), а не просто близкие по теме — каждый материал сам по себе кандидат."""
     pid = project["id"]
@@ -363,15 +440,55 @@ async def _cluster_mode(project: dict, mode: str, items: list[dict]) -> tuple[li
         "WHERE project_id = %s AND mode = %s AND state <> 'closed' AND last_seen >= %s AND centroid IS NOT NULL",
         (pid, mode, since),
     )
-    base_threshold = max(project["sim_threshold"], CURATED_SIM_THRESHOLD) if mode == "curated" else project["sim_threshold"]
-    clusterer = OnlineClusterer(
-        base_threshold, window, [Cluster.from_db(r["id"], r["centroid"], r["item_count"], r["first_seen"], r["last_seen"]) for r in rows]
+    existing_items = await db.fetchall(
+        "SELECT i.id, i.cluster_id, i.embedding, i.title_embedding, i.source_id, i.publisher_name, s.name AS source_name "
+        "FROM items i LEFT JOIN sources s ON s.id = i.source_id "
+        "WHERE i.project_id = %s AND i.mode = %s AND i.status = 'clustered' AND i.embedding IS NOT NULL AND i.published_at >= %s "
+        "ORDER BY i.published_at ASC, i.id ASC",
+        (pid, mode, since),
     )
     index = VectorIndex()
-    for r in await db.fetchall(
-        "SELECT id, embedding FROM items WHERE project_id = %s AND mode = %s AND status = 'clustered' AND published_at >= %s", (pid, mode, since)
-    ):
-        index.add(r["id"], unit_vector(r["embedding"]))
+    cluster_titles: dict[int, list[np.ndarray]] = defaultdict(list)
+    cluster_sources: dict[int, set[str]] = defaultdict(set)
+    cluster_members: dict[int, list[np.ndarray]] = defaultdict(list)
+    for r in existing_items:
+        if r.get("embedding") is None:
+            continue
+        emb = unit_vector(r["embedding"])
+        if emb.ndim != 1 or emb.shape[0] == 0:
+            continue
+        index.add(r["id"], emb)
+        cid = r.get("cluster_id")
+        if cid is not None:
+            cid_int = int(cid)
+            if len(cluster_members[cid_int]) < MAX_REPRESENTATIVES:
+                cluster_members[cid_int].append(emb)
+            if r.get("title_embedding") is not None:
+                cluster_titles[cid_int].append(unit_vector(r["title_embedding"]))
+            sk = _source_key(r.get("publisher_name"), r.get("source_name"), r.get("source_id"))
+            if sk:
+                cluster_sources[cid_int].add(sk)
+
+    init_clusters: list[Cluster] = []
+    for r in rows:
+        cid = int(r["id"])
+        t_vecs = cluster_titles.get(cid)
+        title_centroid = np.mean(t_vecs, axis=0) if t_vecs else None
+        init_clusters.append(
+            Cluster.from_db(
+                cid,
+                r["centroid"],
+                r["item_count"],
+                r["first_seen"],
+                r["last_seen"],
+                title_centroid=title_centroid,
+                sources=cluster_sources.get(cid, ()),
+                members=cluster_members.get(cid, ()),
+            )
+        )
+
+    base_threshold = max(project["sim_threshold"], CURATED_SIM_THRESHOLD) if mode == "curated" else project["sim_threshold"]
+    clusterer = OnlineClusterer(base_threshold, window, init_clusters, strict_guards=strict_guards)
 
     assigned: list[tuple[int, Cluster]] = []
     dups: list[tuple[int, int]] = []
@@ -381,33 +498,42 @@ async def _cluster_mode(project: dict, mode: str, items: list[dict]) -> tuple[li
         if near_id is not None and near_sim >= DUP_SIM:
             dups.append((r["id"], near_id))
             continue
-        threshold = clusterer.threshold
-        if r["is_search_result"]:
-            clusterer.threshold = max(threshold, SEARCH_SIM_THRESHOLD)
-        cluster, _ = clusterer.add(v, r["published_at"])
-        clusterer.threshold = threshold
+        sk = _source_key(r.get("publisher_name"), r.get("source_name"), r.get("source_id"))
+        override = max(base_threshold, SEARCH_SIM_THRESHOLD) if r["is_search_result"] else None
+        cluster, _ = clusterer.add(
+            v,
+            r["published_at"],
+            title_vec=r.get("title_embedding"),
+            source_key=sk,
+            threshold_override=override,
+        )
         assigned.append((r["id"], cluster))
         index.add(r["id"], v)
     return assigned, dups, [c for c in clusterer.clusters if c.touched]
 
 
-async def cluster_new(project: dict) -> dict:
+async def cluster_new(project: dict, provider=None) -> dict:
     pid = project["id"]
     items = await db.fetchall(
-        "SELECT i.id, i.published_at, i.embedding, i.mode, "
-        "EXISTS(SELECT 1 FROM sources s WHERE s.id = i.source_id AND s.url LIKE 'https://news.google.com/rss/search?%%') AS is_search_result "
-        "FROM items i WHERE i.project_id = %s AND i.status = 'embedded' ORDER BY i.published_at, i.id",
+        "SELECT i.id, i.published_at, i.embedding, i.title_embedding, i.mode, i.source_id, i.publisher_name, "
+        "s.name AS source_name, "
+        "EXISTS(SELECT 1 FROM sources s2 WHERE s2.id = i.source_id AND s2.url LIKE 'https://news.google.com/rss/search?%%') AS is_search_result "
+        "FROM items i LEFT JOIN sources s ON s.id = i.source_id "
+        "WHERE i.project_id = %s AND i.status = 'embedded' ORDER BY i.published_at, i.id",
         (pid,),
     )
     if not items:
         return {"clustered": 0, "duplicates": 0, "new_clusters": 0}
+    if provider is None:
+        provider = await refresh_provider()
+    strict_guards = getattr(provider, "name", "stub") != "stub"
     assigned: list[tuple[int, Cluster]] = []
     dups: list[tuple[int, int]] = []
     touched: list[tuple[str, Cluster]] = []
     for mode in ("news", "curated"):
         batch = [r for r in items if r["mode"] == mode]
         if batch:
-            a, d, t = await _cluster_mode(project, mode, batch)
+            a, d, t = await _cluster_mode(project, mode, batch, strict_guards=strict_guards)
             assigned += a
             dups += d
             touched += [(mode, c) for c in t]
@@ -631,7 +757,8 @@ async def clear_clusters(project_id: int) -> tuple[int, int]:
             if not cluster_ids:
                 return 0, 0
             cur = await conn.execute(
-                "UPDATE items SET status = 'ignored', cluster_id = NULL, dup_of = NULL "
+                "UPDATE items SET status = 'ignored', cluster_id = NULL, dup_of = NULL, "
+                "embedding = NULL, title_embedding = NULL "
                 "WHERE cluster_id = ANY(%s) RETURNING id",
                 (cluster_ids,),
             )
@@ -644,28 +771,57 @@ async def process_project(project_id: int) -> dict:
     project = await get_project(project_id)
     if not project or not project["active"]:
         return {}
+    t0 = time.monotonic()
+    stats: dict = {}
     async with db.advisory_lock(db.AdvisoryLock.PROJECT_PIPELINE, project_id) as got:
         if not got:
             raise jobs.Retry(5)
-        provider = await refresh_provider()
-        if await ensure_embedding_space(project, provider):
-            project = await get_project(project_id)
-        await ensure_topic_embedding(project, provider)
-        dedup_stats = await deduplicate_new(project)
-        embedded = await embed_new(project, provider)
-        stats = await cluster_new(project)
-        stats["lexical_duplicates"] = dedup_stats.get("duplicates", 0)
-        stats["duplicates"] = stats.get("duplicates", 0) + stats["lexical_duplicates"]
-        stats["embedded"] = embedded
-        stats["scored"] = await refresh_clusters(project)
-        # Оценка интересности сюжетов (после скоринга); самые интересные публикуются сразу.
-        if interest_mod.enabled(provider, project):
-            candidates = await select_clusters(project, RATING_POOL, for_rating=True)
-            if candidates:
-                await interest_mod.rank_by_interest(project, provider, candidates, limit=len(candidates))
-                await queue_instant(project)
-        if getattr(provider, "supports_chat", False) and await aspects_mod.needs_aspects(project):
-            await aspects_mod.schedule(project_id)
+        try:
+            provider = await refresh_provider()
+            if await ensure_embedding_space(project, provider):
+                project = await get_project(project_id)
+            await ensure_topic_embedding(project, provider)
+            await set_pipeline_progress(project_id, "dedup")
+            dedup_stats = await deduplicate_new(project)
+            embedded = await embed_new(project, provider)
+            await set_pipeline_progress(project_id, "clustering")
+            stats = await cluster_new(project, provider=provider)
+            stats["lexical_duplicates"] = dedup_stats.get("duplicates", 0)
+            stats["duplicates"] = stats.get("duplicates", 0) + stats["lexical_duplicates"]
+            stats["embedded"] = embedded
+            stats["merged"] = max(0, stats.get("clustered", 0) - stats.get("new_clusters", 0))
+            await set_pipeline_progress(project_id, "scoring")
+            stats["scored"] = await refresh_clusters(project)
+            # Оценка интересности сюжетов (после скоринга); самые интересные публикуются сразу.
+            if interest_mod.enabled(provider, project):
+                if interest_mod.local_enabled(project):
+                    all_open = await db.fetchall(
+                        f"SELECT c.id FROM clusters c WHERE c.project_id = %s AND c.state = 'open' "
+                        f"AND c.last_seen >= now() - {MODE_WINDOW_SQL} ORDER BY c.id DESC",
+                        (project_id, *_windows(project)),
+                    )
+                    if all_open:
+                        await interest_mod.rank_by_interest(project, provider, all_open, limit=len(all_open))
+                candidates = await select_clusters(project, RATING_POOL, for_rating=True)
+                if candidates:
+                    await interest_mod.rank_by_interest(project, provider, candidates, limit=len(candidates))
+                    await queue_instant(project)
+            # Автогенерация topic_aspects через LLM отключена: подтемы разбираются из поля topic локально.
+        finally:
+            await set_pipeline_progress(
+                project_id,
+                "idle",
+                last_run={
+                    "embedded": stats.get("embedded", 0),
+                    "clustered": stats.get("clustered", 0),
+                    "new_clusters": stats.get("new_clusters", 0),
+                    "merged": stats.get("merged", 0),
+                    "duplicates": stats.get("duplicates", 0),
+                    "scored": stats.get("scored", 0),
+                    "duration_sec": round(time.monotonic() - t0, 1),
+                    "finished_at": utcnow().isoformat(),
+                },
+            )
     log.info("project %s processed: %s", project_id, stats)
     await events.notify("pipeline", project_id=project_id, stage="processed", **stats)
     if provider.name != "stub" and await needs_topic_backfill(project_id, bool(project_topic_aspects(project))):
@@ -673,37 +829,74 @@ async def process_project(project_id: int) -> dict:
     return stats
 
 
+async def recluster_open(project_id: int) -> dict:
+    """Пересобирает открытые сюжеты без черновиков с текущим порогом и правилами кластеризации."""
+    async with db.advisory_lock(db.AdvisoryLock.PROJECT_PIPELINE, project_id) as got:
+        if not got:
+            raise jobs.Retry(5)
+        await set_pipeline_progress(project_id, "clustering")
+        async with db.pool.connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute(
+                    "SELECT c.id FROM clusters c WHERE c.project_id = %s AND c.state = 'open' AND c.published_at IS NULL "
+                    "AND NOT EXISTS (SELECT 1 FROM drafts d WHERE c.id = ANY(d.cluster_ids)) FOR UPDATE",
+                    (project_id,),
+                )
+                cluster_ids = [int(row["id"]) for row in await cur.fetchall()]
+                reset_items = 0
+                if cluster_ids:
+                    cur = await conn.execute(
+                        "UPDATE items SET status = CASE WHEN embedding IS NOT NULL THEN 'embedded' ELSE 'new' END, "
+                        "cluster_id = NULL, dup_of = NULL "
+                        "WHERE cluster_id = ANY(%s) AND status IN ('clustered', 'duplicate') RETURNING id",
+                        (cluster_ids,),
+                    )
+                    reset_items = len(await cur.fetchall())
+                    await conn.execute("DELETE FROM clusters WHERE id = ANY(%s)", (cluster_ids,))
+    stats = await process_project(project_id)
+    return {"reset_clusters": len(cluster_ids), "reset_items": reset_items, **stats}
+
+
+@jobs.handler("recluster_project")
+async def recluster_project_job(payload: dict) -> None:
+    await recluster_open(int(payload["project_id"]))
+
+
 @jobs.handler("process_project")
 async def process_project_job(payload: dict) -> None:
     project_id = int(payload["project_id"])
-    pending = await db.fetchone(
-        "SELECT i.source_id, i.article_content_status, i.article_content_started_at FROM items i "
-        f"JOIN sources s ON s.id = i.source_id WHERE i.project_id = %s AND {NEEDS_CONTENT_SQL} "
-        "AND i.status = 'new' AND i.article_content_status IN ('pending','running') ORDER BY i.published_at DESC LIMIT 1",
+    pending_rows = await db.fetchall(
+        "SELECT DISTINCT ON (i.source_id) i.source_id, i.article_content_status, i.article_content_started_at "
+        f"FROM items i JOIN sources s ON s.id = i.source_id WHERE i.project_id = %s AND {NEEDS_CONTENT_SQL} "
+        "AND i.status = 'new' AND i.article_content_status IN ('pending','running') "
+        "ORDER BY i.source_id, i.published_at DESC",
         (project_id,),
     )
-    if pending and jobs.current_age_seconds() < 900:
-        source_id = int(pending["source_id"])
-        if pending["article_content_status"] == "running":
-            age = (utcnow() - pending["article_content_started_at"]).total_seconds() if pending["article_content_started_at"] else 0
-            if age < 600:
-                raise jobs.Retry(5)
-            await db.execute(
-                "UPDATE items SET article_content_status = 'pending', article_content_started_at = NULL "
-                "WHERE source_id = %s AND status = 'new' AND article_content_status = 'running' "
-                "AND article_content_started_at < now() - interval '10 minutes'",
-                (source_id,),
+    if pending_rows and jobs.current_age_seconds() < 900:
+        any_running = False
+        for pending in pending_rows:
+            source_id = int(pending["source_id"])
+            if pending["article_content_status"] == "running":
+                age = (utcnow() - pending["article_content_started_at"]).total_seconds() if pending["article_content_started_at"] else 0
+                if age < 600:
+                    any_running = True
+                    continue
+                await db.execute(
+                    "UPDATE items SET article_content_status = 'pending', article_content_started_at = NULL "
+                    "WHERE source_id = %s AND status = 'new' AND article_content_status = 'running' "
+                    "AND article_content_started_at < now() - interval '10 minutes'",
+                    (source_id,),
+                )
+            active = await db.fetchone(
+                "SELECT 1 FROM jobs WHERE kind = 'enrich_articles' AND status IN ('queued','running') "
+                "AND payload->>'source_id' = %s LIMIT 1",
+                (str(source_id),),
             )
-        active = await db.fetchone(
-            "SELECT 1 FROM jobs WHERE kind = 'enrich_articles' AND status IN ('queued','running') "
-            "AND payload->>'source_id' = %s LIMIT 1",
-            (str(source_id),),
-        )
-        if not active:
-            await jobs.enqueue(
-                "enrich_articles",
-                {"source_id": source_id, "project_id": project_id},
-                dedupe_key=f"enrich:{project_id}:{source_id}",
-            )
-        raise jobs.Retry(3)
+            if not active:
+                await jobs.enqueue(
+                    "enrich_articles",
+                    {"source_id": source_id, "project_id": project_id},
+                    dedupe_key=f"enrich:{project_id}:{source_id}",
+                )
+        raise jobs.Retry(5 if any_running else 3)
     await process_project(project_id)

@@ -25,12 +25,12 @@ FEW_SHOT_TOP_K = 3
 
 def mode_for(project: dict | None = None) -> str:
     proj_mode = (project or {}).get("interest_mode")
-    if proj_mode in {"hybrid", "local"}:
+    if proj_mode in {"hybrid", "local", "llm"}:
         return str(proj_mode)
     cfg_mode = get_settings().interest_mode
-    if cfg_mode in {"hybrid", "local"}:
+    if cfg_mode in {"hybrid", "local", "llm"}:
         return str(cfg_mode)
-    return "llm"
+    return "local"
 
 
 def local_enabled(project: dict | None = None) -> bool:
@@ -49,18 +49,28 @@ def enabled(provider, project: dict | None = None) -> bool:
     return local_enabled(project) or bool(getattr(provider, "supports_chat", False))
 
 
+def _has_valid_roc_ci(state: dict) -> bool:
+    if state.get("stage") != "trained":
+        return False
+    cv = (state.get("metrics") or {}).get("cv") or state.get("cv") or {}
+    ci = cv.get("roc_auc_ci") or (cv.get("ci95") or {}).get("roc_auc")
+    return bool(isinstance(ci, (list, tuple)) and len(ci) == 2 and float(ci[0]) > 0.5)
+
+
 def thresholds_allowed(project: dict | None = None) -> bool:
-    mode = mode_for(project)
+    obj = project or {}
+    if "editorial_model_state" not in obj and "stage" in obj:
+        state = obj
+        mode = obj.get("interest_mode") if obj.get("interest_mode") in {"hybrid", "local", "llm"} else "hybrid"
+    else:
+        state = obj.get("editorial_model_state") or {}
+        mode = mode_for(obj)
     if mode == "local":
-        state = (project or {}).get("editorial_model_state") or {}
-        return state.get("stage") == "AB" and state.get("t8") is not None
+        if state.get("stage") == "AB" and state.get("t8") is not None:
+            return True
+        return _has_valid_roc_ci(state)
     if mode == "hybrid":
-        state = (project or {}).get("editorial_model_state") or {}
-        if state.get("stage") != "trained":
-            return False
-        cv = (state.get("metrics") or {}).get("cv") or state.get("cv") or {}
-        ci = cv.get("roc_auc_ci") or (cv.get("ci95") or {}).get("roc_auc")
-        return bool(isinstance(ci, (list, tuple)) and len(ci) == 2 and float(ci[0]) > 0.5)
+        return _has_valid_roc_ci(state)
     return True
 
 
@@ -358,12 +368,22 @@ async def _rank_local(project: dict, candidates: list[dict], limit: int) -> list
         else:
             rated[c["id"]] = float(row["interest"])
     scores = await editorial_model.evaluate_interest_local(project, needs) if needs else {}
-    for cid, (score, reason) in scores.items():
-        await db.execute(
-            "UPDATE clusters SET interest = %s, interest_reason = %s, interest_items = item_count, interest_model = %s WHERE id = %s",
-            (score, reason, model, cid),
-        )
-        rated[cid] = score
+    if scores:
+        if getattr(db, "pool", None) is not None:
+            async with db.pool.connection() as conn:
+                for cid, (score, reason) in scores.items():
+                    await conn.execute(
+                        "UPDATE clusters SET interest = %s, interest_reason = %s, interest_items = item_count, interest_model = %s WHERE id = %s",
+                        (score, reason, model, cid),
+                    )
+                    rated[cid] = score
+        else:
+            for cid, (score, reason) in scores.items():
+                await db.execute(
+                    "UPDATE clusters SET interest = %s, interest_reason = %s, interest_items = item_count, interest_model = %s WHERE id = %s",
+                    (score, reason, model, cid),
+                )
+                rated[cid] = score
     for c in candidates:
         c["interest"] = rated.get(c["id"])
     order = {c["id"]: i for i, c in enumerate(candidates)}

@@ -205,6 +205,27 @@ def _media_caption(text: str, draft: dict, opts: dict) -> str | None:
     return caption if len(strip_html(caption)) <= CAPTION_LIMIT and len(strip_html(text)) <= 1200 else None
 
 
+async def _download_draft_video(draft: dict) -> tuple[bytes, str] | None:
+    video_url = draft["video_url"]
+    kind = draft.get("video_kind") or "video"
+    try:
+        return await media.download_video(video_url, kind)
+    except (httpx.HTTPError, ValueError) as e:
+        log.warning("%s download failed for %s (%s); trying to refresh source URL",
+                    kind, _safe_media_url(video_url), type(e).__name__)
+    checks = draft.get("checks") or {}
+    refreshed_url = await media.refresh_video_url(video_url, kind, draft.get("citations") or [], checks.get("primary_link"))
+    if not refreshed_url:
+        log.warning("could not refresh %s for draft %s; sending with image", kind, draft.get("id"))
+        return None
+    try:
+        return await media.download_video(refreshed_url, kind)
+    except (httpx.HTTPError, ValueError) as e:
+        log.warning("%s refreshed download failed for %s (%s); sending with image",
+                    kind, _safe_media_url(refreshed_url), type(e).__name__)
+        return None
+
+
 async def _send_with_video(client: httpx.AsyncClient, base: str, token: str, chat_id: str, text: str, draft: dict, opts: dict) -> SendResult | None:
     """Видео (sendVideo) или GIF (sendAnimation) с подписью одним сообщением. None — ролик не подошёл (подпись не
     влезает в 1024 символа, файл не скачался, Telegram его отклонил): тогда пост уходит с картинкой."""
@@ -212,11 +233,10 @@ async def _send_with_video(client: httpx.AsyncClient, base: str, token: str, cha
     if caption is None:
         return None
     kind = draft.get("video_kind") or "video"
-    try:
-        data, ctype = await media.download_video(draft["video_url"], kind)
-    except Exception as e:
-        log.warning("%s download failed (%s): %s; sending with image", kind, draft["video_url"], e)
+    downloaded = await _download_draft_video(draft)
+    if downloaded is None:
         return None
+    data, ctype = downloaded
     method, field, name = ("sendAnimation", "animation", "animation.gif") if kind == "animation" else ("sendVideo", "video", "video.mp4")
     if kind == "animation" and ctype == "image/gif" and (mp4 := await media.gif_to_mp4(data)):
         data, ctype, name = mp4, "video/mp4", "animation.mp4"  # иначе Telegram сам пережмёт GIF с потерей качества
@@ -229,6 +249,15 @@ async def _send_with_video(client: httpx.AsyncClient, base: str, token: str, cha
         log.warning("%s rejected (%s); sending with image", method, res.error)
         return None  # 4xx — сообщение не создано, повтор с картинкой дубля не даст
     return res
+
+
+def _safe_media_url(url: str) -> str:
+    """Omit query credentials such as expiring signed URLs from logs."""
+    try:
+        parts = httpx.URL(url)
+        return str(parts.copy_with(query=None, fragment=None))
+    except httpx.InvalidURL:
+        return "<invalid URL>"
 
 
 async def _send_album(client: httpx.AsyncClient, base: str, token: str, chat_id: str, text: str, draft: dict, opts: dict) -> SendResult | None:
@@ -244,9 +273,15 @@ async def _send_album(client: httpx.AsyncClient, base: str, token: str, chat_id:
     files, items = {}, []
     for kind, url in entries[:4]:
         try:
-            data, ctype = await (media.download_video(url) if kind == "video" else download_image(url))
+            if kind == "video":
+                downloaded = await _download_draft_video(draft)
+                if downloaded is None:
+                    continue
+                data, ctype = downloaded
+            else:
+                data, ctype = await download_image(url)
         except Exception as e:
-            log.info("album item %s skipped: %s", url, e)
+            log.info("album item %s skipped (%s)", _safe_media_url(url), type(e).__name__)
             continue
         key = f"f{len(items)}"
         files[key] = (f"{key}.{'mp4' if kind == 'video' else 'jpg'}", data, ctype)
@@ -560,7 +595,8 @@ async def apply_result(pub: dict, res: SendResult, draft: dict, auto_retry_unkno
             (res.external_id, pub["id"]),
         )
         await _mark_published(draft)
-        await editorial_model.register_editorial_action(draft["project_id"])
+        if draft.get("approved_by") is None and editorial_model.include_auto_published_enabled():
+            await editorial_model.register_editorial_action(draft["project_id"])
     elif res.kind == "retry" or (res.kind == "unknown" and auto_retry_unknown):
         if pub["attempts"] >= MAX_ATTEMPTS:
             status = "failed"
@@ -739,4 +775,3 @@ async def _check_vk(cfg: dict) -> dict:
             return {"ok": True, "message": f"Сообщество «{name}» найдено, токен действителен. Проверка ничего не опубликовала."}
         err = data.get("error", {})
         return {"ok": False, "message": f"VK ошибка: {err.get('error_msg', 'не удалось получить данные группы')}"}
-

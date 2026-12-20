@@ -1,6 +1,7 @@
 """Подготовка контекста для генерации: из кластера берём несколько репрезентативных материалов и в каждом —
 предложения, ближайшие к центроиду. Так модель получает 2–5 тыс. токенов вместо полных текстов, а у каждого предложения известен источник."""
 import logging
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime
@@ -8,12 +9,23 @@ from datetime import datetime
 import numpy as np
 
 from .. import db
-from ..providers import LLMUnavailable
 from ..textutil import promised_count, split_sentences, truncate
 from .clustering_core import unit_vector
 
 log = logging.getLogger("pulse.context")
 MAX_CONTEXT_CHARS = 7000
+DEFAULT_CONTEXT_ITEMS = 6
+DEFAULT_CONTEXT_SENTENCES = 3
+_WORD_RE = re.compile(r"[A-Za-zА-Яа-яЁё0-9]{3,}")
+
+
+def _lexical_overlap(query_tokens: set[str], sentence: str) -> float:
+    if not query_tokens:
+        return 0.0
+    tokens = {m.group(0).casefold() for m in _WORD_RE.finditer(sentence or "")}
+    if not tokens:
+        return 0.0
+    return len(query_tokens & tokens) / (len(tokens) ** 0.5)
 # Пост о видео или статье пишется по одному материалу — ему нужен не «ядро сюжета» из трёх фраз, а заметная часть текста.
 CURATED_CONTEXT_SENTENCES = 24
 CURATED_SCAN_SENTENCES = 120
@@ -104,9 +116,11 @@ async def build_blocks(project: dict, cluster_id: int, start_n: int, provider) -
     centroid = unit_vector(cluster["centroid"])
     rows.sort(key=lambda r: -(float(unit_vector(r["embedding"]) @ centroid) + 0.15 * float(r["authority"])))
 
+    ctx_items = max(1, int(project.get("context_items") or DEFAULT_CONTEXT_ITEMS))
+    ctx_sentences = max(1, int(project.get("context_sentences") or DEFAULT_CONTEXT_SENTENCES))
     chosen, per_source = [], Counter()
     for r in rows:
-        if len(chosen) >= project["context_items"]:
+        if len(chosen) >= ctx_items:
             break
         if per_source[r["source_id"]] >= 2:  # не даём одному источнику забить контекст
             continue
@@ -124,37 +138,28 @@ async def build_blocks(project: dict, cluster_id: int, start_n: int, provider) -
     if curated:
         k, scan = CURATED_CONTEXT_SENTENCES, CURATED_SCAN_SENTENCES
     elif single:
-        k, scan = max(project["context_sentences"], SINGLE_CONTEXT_SENTENCES), SINGLE_SCAN_SENTENCES
+        k, scan = max(ctx_sentences, SINGLE_CONTEXT_SENTENCES), SINGLE_SCAN_SENTENCES
     else:
-        k, scan = max(1, project["context_sentences"]), 14
-    per_item = []
-    pool_sentences: list[str] = []
-    for r in chosen:
-        # Подборка («14 лучших скиллов») держит главное в пунктах далеко от начала: из первых 14 фраз модель видит
-        # только вступление и пишет текст, который не сходится с заголовком. Такой материал читается как статья.
+        k, scan = ctx_sentences, 14
+
+    # Быстрый лексический отбор предложений без лишних вызовов эмбеддингов при генерации
+    query_tokens = {
+        m.group(0).casefold()
+        for r in chosen
+        for m in _WORD_RE.finditer(r["title"] or "")
+    }
+    blocks = []
+    cap = max(300, MAX_CONTEXT_CHARS // max(len(chosen), 1))
+    for idx, r in enumerate(chosen):
         item_k, item_scan = (CURATED_CONTEXT_SENTENCES, CURATED_SCAN_SENTENCES) if promised_count(r["title"]) else (k, scan)
         sents = split_sentences(r["text"])[:item_scan] or [r["title"]]
         rest = sents[1:] if len(sents) > item_k else []
-        per_item.append((sents, rest, item_k))
-        pool_sentences.extend(rest)
-
-    vecs = None
-    if pool_sentences:
-        try:
-            vecs = await provider.embed(pool_sentences, project_id=project["id"])
-        except LLMUnavailable:
-            log.warning("sentence embedding unavailable, falling back to lead sentences")
-
-    blocks, offset = [], 0
-    cap = max(300, MAX_CONTEXT_CHARS // max(len(chosen), 1))
-    for idx, (r, (sents, rest, item_k)) in enumerate(zip(chosen, per_item)):
-        if rest and vecs is not None:
-            sims = [float(unit_vector(v) @ centroid) for v in vecs[offset : offset + len(rest)]]
-            top = sorted(np.argsort(sims)[::-1][: item_k - 1])
+        if rest:
+            scores = [_lexical_overlap(query_tokens, s) for s in rest]
+            top = sorted(np.argsort(scores)[::-1][: item_k - 1])
             picked = [sents[0]] + [rest[j] for j in top]
         else:
             picked = sents[:item_k]
-        offset += len(rest)
         text = truncate(" ".join(picked), cap)
         blocks.append(
             Block(

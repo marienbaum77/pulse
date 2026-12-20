@@ -317,15 +317,32 @@ async def test_reject_returns_clusters_to_work():
     assert (await db.fetchone("SELECT state FROM clusters WHERE id = %s", (d["cluster_ids"][0],)))["state"] == "excluded"
 
 
-async def test_regenerating_a_rejected_draft_explicitly_reopens_its_story():
+async def test_regenerating_a_rejected_draft_explicitly_reopens_its_story(monkeypatch):
     pid = await _pipeline()
     [did] = await run_generation({"project_id": pid, "kind": "post", "top_n": 1})
     draft = await db.fetchone("SELECT cluster_ids FROM drafts WHERE id = %s", (did,))
     assert await drafts_service.reject(did) is True
 
+    queued_payload = {}
+
+    async def enqueue(kind, payload):
+        queued_payload.update(job_kind=kind, payload=payload)
+        return 123
+
+    monkeypatch.setattr("app.api.content.jobs.enqueue", enqueue)
     queued = await regenerate_draft(did, {"id": 1})
 
-    assert "job_id" in queued
+    assert queued == {"job_id": 123}
+    assert queued_payload == {
+        "job_kind": "generate",
+        "payload": {
+            "project_id": pid,
+            "kind": "post",
+            "cluster_ids": draft["cluster_ids"],
+            "user_id": 1,
+            "force_llm": True,
+        },
+    }
     assert (await db.fetchone("SELECT state FROM clusters WHERE id = %s", (draft["cluster_ids"][0],)))["state"] == "open"
 
 

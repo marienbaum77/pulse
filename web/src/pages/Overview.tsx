@@ -1,14 +1,15 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { FileText, ListPlus } from "lucide-react";
+import { useQuery } from "@tanstack/react-query";
 import { api } from "../lib/api";
-import { useAuth, useProject, useToast } from "../lib/context";
+import { useAuth, useProject } from "../lib/context";
 import { ago, dateTime, fmtNum, plural } from "../lib/format";
 import { PUB_STATUS } from "../lib/labels";
 import type { Dashboard } from "../lib/types";
 import { DailyBars } from "../components/charts";
+import { EditorialModelCard } from "../components/EditorialModelCard";
 import { NoProject } from "../components/NoProject";
+import { PipelineMonitorCard } from "../components/PipelineMonitor";
 import { Badge, ErrorNote, PageHeader, Spinner } from "../components/ui";
 
 const N = ({ children }: { children: React.ReactNode }) => <b className="num font-semibold">{children}</b>;
@@ -16,23 +17,12 @@ const N = ({ children }: { children: React.ReactNode }) => <b className="num fon
 export default function Overview() {
   const { project, loading } = useProject();
   const { can } = useAuth();
-  const toast = useToast();
-  const qc = useQueryClient();
   const [days, setDays] = useState(7);
   const q = useQuery({
     queryKey: ["dashboard", project?.id, days],
     queryFn: () => api<Dashboard>("/dashboard", { params: { project_id: project!.id, days } }),
     enabled: !!project,
     refetchInterval: 60_000,
-  });
-  const gen = useMutation({
-    mutationFn: (v: { kind: "post" | "digest"; top_n: number }) => api("/drafts/generate", { method: "POST", body: { project_id: project!.id, ...v } }),
-    onSuccess: () => {
-      toast("Задача поставлена в очередь постов", "info");
-      qc.invalidateQueries({ queryKey: ["dashboard"] });
-      qc.invalidateQueries({ queryKey: ["generation-queue"] });
-    },
-    onError: (e: Error) => toast(e.message, "bad"),
   });
 
   if (loading) return <Spinner />;
@@ -44,12 +34,6 @@ export default function Overview() {
       <PageHeader
         title={project.name}
         sub={project.topic || "Тема проекта не задана — добавьте её в настройках, чтобы сюжеты оценивались по близости к теме."}
-        actions={can("editor") && (
-          <>
-            <button className="btn" onClick={() => gen.mutate({ kind: "post", top_n: 1 })} disabled={gen.isPending}><FileText size={16} />Пост по главному сюжету</button>
-            <button className="btn btn-primary" onClick={() => gen.mutate({ kind: "digest", top_n: 5 })} disabled={gen.isPending}><ListPlus size={16} />Собрать дайджест</button>
-          </>
-        )}
       />
 
       {q.isLoading && <Spinner />}
@@ -114,6 +98,15 @@ export default function Overview() {
             </div>
 
             <div className="space-y-10 min-w-0">
+              <PipelineMonitorCard projectId={project.id} canEdit={can("editor")} />
+              {project.interest_mode && project.interest_mode !== "llm" && (
+                <EditorialModelCard
+                  projectId={project.id}
+                  interestMode={project.interest_mode}
+                  canEdit={can("editor")}
+                  compact
+                />
+              )}
               <section>
                 <h2 className="text-lg font-semibold mb-2">Очередь постов</h2>
                 {d.generation_queue.length === 0 && d.generating.length === 0 && d.review.length === 0 && d.queue.length === 0 && <p className="text-muted py-2">Очередь пуста. Плановые запуски и новые посты появятся здесь.</p>}

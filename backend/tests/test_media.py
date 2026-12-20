@@ -137,6 +137,8 @@ async def test_post_media_follows_article_to_origin_and_repo_once():
             )
         if path == "/modal-labs/sandbox":
             return 200, {"Content-Type": "text/html"}, '<html><body><article><img src="/img/readme.png" alt="diagram"></article></body></html>'
+        if path == "/v/demo.mp4":
+            return 200, {"Content-Type": "video/mp4"}, VIDEO
         return 404, {}, b""
 
     async with MiniServer(handler) as srv:
@@ -154,7 +156,42 @@ async def test_post_media_follows_article_to_origin_and_repo_once():
         meta = (await db.fetchone("SELECT meta FROM items WHERE id = %s", (item["id"],)))["meta"]
         cites[0]["media"] = meta["media"]
         assert (await media.post_media(cites, repo))["origin_images"] == found["origin_images"]
-        assert len(hits) == 3
+        assert hits.count("/news/modal") == 1
+        assert hits.count("/blog/scaling-million-sandboxes") == 1
+        assert hits.count("/modal-labs/sandbox") == 1
+
+
+async def test_post_media_refreshes_expired_cached_repo_video(monkeypatch):
+    repo_url = "https://github.com/MagoStudio/MagoStudio"
+    expired = "https://private-user-images.githubusercontent.com/video.mp4?token=expired"
+    refreshed = "https://private-user-images.githubusercontent.com/video.mp4?token=refreshed"
+    writes = []
+
+    async def analyzed(item_id, url, title, cached):
+        return {
+            "repo_media": {"url": repo_url, "videos": [{"url": expired, "kind": "video"}]},
+        }
+
+    async def page_media(url):
+        assert url == repo_url
+        return {"videos": [{"url": refreshed, "kind": "video"}]}
+
+    async def pick_video(videos):
+        return {"url": refreshed, "kind": "video"} if videos[0]["url"] == refreshed else None
+
+    async def execute(query, params):
+        writes.append((query, params))
+
+    monkeypatch.setattr(media, "_analyzed", analyzed)
+    monkeypatch.setattr(media, "_page_media", page_media)
+    monkeypatch.setattr(media, "pick_video", pick_video)
+    monkeypatch.setattr(db, "execute", execute)
+    citations = [{"item_id": 1, "url": "https://news.example/mago", "title": "Mago Studio", "kind": "article"}]
+
+    found = await media.post_media(citations, {"url": repo_url, "kind": "repo"})
+
+    assert found["videos"] == [{"url": refreshed, "kind": "video"}]
+    assert len(writes) == 1
 
 
 def test_classify_album_response_uses_first_message():
@@ -214,6 +251,48 @@ async def test_telegram_sends_video_animation_and_album_with_fallbacks(monkeypat
         reject.add("sendMediaGroup")
         assert (await publisher.send_telegram(channel, album, {"id": 6})).kind == "sent"
         assert [c[0] for c in calls[-2:]] == ["sendMediaGroup", "sendVideo"]  # альбом отклонён — видео с подписью
+
+
+async def test_telegram_refreshes_expired_video_url(monkeypatch):
+    calls = []
+
+    async def page_media(url):
+        assert url == "https://github.com/MagoStudio/MagoStudio"
+        return {"videos": [{"url": f"{srv.url}/video.mp4?token=fresh", "kind": "video"}]}
+
+    def handler(method, path, headers, body):
+        if path == "/video.mp4?token=expired":
+            return 404, {}, b"expired"
+        if path == "/video.mp4?token=fresh":
+            return 200, {"Content-Type": "video/mp4"}, VIDEO
+        if path.startswith("/img/"):
+            return 200, {"Content-Type": "image/png"}, b"\x89PNG-bytes"
+        if path.startswith("/bot"):
+            method_name = path.rsplit("/", 1)[-1]
+            calls.append(method_name)
+            if method_name == "sendMediaGroup":
+                return 200, {"Content-Type": "application/json"}, '{"ok":true,"result":[{"message_id":8},{"message_id":9}]}'
+            return 200, {"Content-Type": "application/json"}, '{"ok":true,"result":{"message_id":8}}'
+        return 404, {}, b"not found"
+
+    async with MiniServer(handler) as srv:
+        monkeypatch.setattr(media, "_page_media", page_media)
+        monkeypatch.setenv("T_BOT", "OK")
+        channel = {"config": {"chat_id": "@c", "token_env": "T_BOT", "api_base": srv.url}}
+        draft = {
+            "id": 8, "title": "Mago Studio", "body": "Вышло обновление.",
+            "citations": [], "video_url": f"{srv.url}/video.mp4?token=expired", "video_kind": "video",
+            "checks": {"primary_link": {"url": "https://github.com/MagoStudio/MagoStudio", "kind": "repo"}},
+        }
+
+        result = await publisher.send_telegram(channel, draft, {"id": 8})
+        assert result.kind == "sent"
+        assert calls == ["sendVideo"]
+
+        album_draft = {**draft, "image_url": f"{srv.url}/img/cover.png", "extra_images": [f"{srv.url}/img/extra.png"]}
+        result = await publisher.send_telegram(channel, album_draft, {"id": 9})
+        assert result.kind == "sent"
+        assert calls[-1] == "sendMediaGroup"
 
 
 def test_image_key_matches_sizes_of_one_picture():

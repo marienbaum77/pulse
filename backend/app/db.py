@@ -4,8 +4,10 @@ import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import numpy as np
 import psycopg
 from pgvector.psycopg import register_vector_async
+from pgvector.psycopg.halfvec import HalfVectorBinaryLoader, HalfVectorLoader
 from pgvector.psycopg.vector import VectorBinaryLoader, VectorLoader
 from psycopg.rows import dict_row
 from psycopg.types import TypeInfo
@@ -75,12 +77,28 @@ class _NumpyBinaryLoader(VectorBinaryLoader):
         return None if v is None else v.to_numpy()
 
 
+class _HalfNumpyLoader(HalfVectorLoader):
+    def load(self, data):
+        v = super().load(data)
+        return None if v is None else v.to_numpy().astype(np.float32)
+
+
+class _HalfNumpyBinaryLoader(HalfVectorBinaryLoader):
+    def load(self, data):
+        v = super().load(data)
+        return None if v is None else v.to_numpy().astype(np.float32)
+
+
 async def _configure(conn: psycopg.AsyncConnection) -> None:
-    """Регистрирует тип vector: в Python значения приходят как numpy.ndarray."""
+    """Регистрирует типы vector и halfvec: в Python значения приходят как numpy.ndarray (float32)."""
     await register_vector_async(conn)
     info = await TypeInfo.fetch(conn, "vector")
     conn.adapters.register_loader(info.oid, _NumpyLoader)
     conn.adapters.register_loader(info.oid, _NumpyBinaryLoader)
+    half_info = await TypeInfo.fetch(conn, "halfvec")
+    if half_info is not None:
+        conn.adapters.register_loader(half_info.oid, _HalfNumpyLoader)
+        conn.adapters.register_loader(half_info.oid, _HalfNumpyBinaryLoader)
     await conn.commit()
 
 

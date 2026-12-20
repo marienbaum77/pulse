@@ -61,6 +61,40 @@ def test_cluster_roundtrip_through_db_representation():
     assert joined is restored and restored.n == 3
 
 
+def test_online_clusterer_same_source_guard_prevents_false_merge():
+    c = OnlineClusterer(0.72, timedelta(hours=48))
+    c1, _ = c.add(vec(1, 0, 0), T0, title_vec=vec(1, 0, 0), source_key="playground.ru")
+    # Та же площадка, сходство ~0.76 — ниже строгого порога для одного источника (0.86)
+    c2, _ = c.add(vec(0.76, 0.65, 0), T0 + timedelta(hours=1), title_vec=vec(0.76, 0.65, 0), source_key="playground.ru")
+    assert c2 is not c1
+
+    # Другой источник с симметричным вектором (близок к c1 на 0.76, а к c2 далёк) объединяется с c1
+    c3, _ = c.add(vec(0.76, -0.65, 0), T0 + timedelta(hours=2), title_vec=vec(0.76, -0.65, 0), source_key="igromania.ru")
+    assert c3 is c1
+
+
+def test_online_clusterer_title_guard_and_cross_language_exception():
+    c = OnlineClusterer(0.72, timedelta(hours=48))
+    c1, _ = c.add(vec(1, 0, 0), T0, title_vec=vec(1, 0, 0), source_key="src-a")
+    # Умеренное сходство текста (0.75), но далёкий заголовок (0.45) — не склеивать
+    c2, _ = c.add(vec(0.75, 0.661, 0), T0 + timedelta(hours=1), title_vec=vec(0.45, 0.893, 0), source_key="src-b")
+    assert c2 is not c1
+
+    # Сильное сходство полного текста (0.85 >= 0.72 + 0.08) допускает более низкое сходство заголовков (0.56)
+    c3, _ = c.add(vec(0.85, -0.527, 0), T0 + timedelta(hours=2), title_vec=vec(0.56, -0.828, 0), source_key="src-c")
+    assert c3 is c1
+
+
+def test_online_clusterer_member_coherence_prevents_centroid_drift():
+    c = OnlineClusterer(0.72, timedelta(hours=48))
+    c1, _ = c.add(vec(1, 0, 0), T0, source_key="src-a")
+    c2, _ = c.add(vec(0.74, 0.672, 0), T0 + timedelta(hours=1), source_key="src-b")
+    assert c2 is c1
+    # Вектор (0.48, 0.877, 0) близок к смещённому центроиду (~0.75), но далёк от первого участника (0.48 < 0.65)
+    c3, _ = c.add(vec(0.48, 0.877, 0), T0 + timedelta(hours=2), source_key="src-c")
+    assert c3 is not c1
+
+
 # ---------- скоринг ----------
 def _features(**over):
     base = dict(centroid=vec(1, 0), source_count=4, authority=0.7, age_hours=2, recent_items=3, window_hours=48, topic_vec=vec(1, 0))

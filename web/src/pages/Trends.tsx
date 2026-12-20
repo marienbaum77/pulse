@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ExternalLink, RotateCcw, Search, Trash2 } from "lucide-react";
+import { ExternalLink, RefreshCw, RotateCcw, Search, Trash2 } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth, useProject, useToast } from "../lib/context";
 import { ago, dateTime, plural } from "../lib/format";
 import { CLUSTER_STATE, CONTENT_KINDS, DRAFT_STATUS } from "../lib/labels";
 import type { Cluster, ClusterDetail } from "../lib/types";
 import { ArrivalStrip } from "../components/charts";
+import { PipelineMonitorCard } from "../components/PipelineMonitor";
 import { Thumb } from "../components/Thumb";
 import { NoProject } from "../components/NoProject";
 import { Badge, Drawer, Empty, ErrorNote, PageHeader, Spinner, Tabs } from "../components/ui";
@@ -53,6 +54,14 @@ export default function Trends() {
       toast(`Удалено сюжетов: ${deleted}; материалы оставлены в базе: ${ignored_items}`);
       qc.invalidateQueries({ queryKey: ["clusters"] });
       qc.invalidateQueries({ queryKey: ["dashboard"] });
+    },
+    onError: (e: Error) => toast(e.message, "bad"),
+  });
+  const recluster = useMutation({
+    mutationFn: () => api(`/projects/${project!.id}/recluster`, { method: "POST" }),
+    onSuccess: () => {
+      toast("Пересборка сюжетов поставлена в очередь", "info");
+      qc.invalidateQueries({ queryKey: ["pipeline-status", project?.id] });
     },
     onError: (e: Error) => toast(e.message, "bad"),
   });
@@ -147,9 +156,25 @@ export default function Trends() {
       <PageHeader
         title="Сюжеты"
         sub={`Материалы, объединённые по смыслу за последние ${project.window_hours} ч. Сортируются по интересности для удобного отбора и быстрой публикации.`}
-        actions={allClusters.length > 0 && <button className="btn btn-danger" disabled={clearAll.isPending} title="Опубликованные сюжеты и сюжеты с черновиками сохранятся" onClick={() => window.confirm("Удалить все неопубликованные сюжеты без связанных черновиков? Опубликованные сюжеты и сюжеты с черновиками сохранятся. Материалы останутся в базе, но не будут повторно собраны в сюжеты.") && clearAll.mutate()}><Trash2 size={15} />{clearAll.isPending ? "Очищаем…" : "Очистить все"}</button>}
+        actions={
+          <>
+            {can("editor") && (
+              <button
+                className="btn"
+                disabled={recluster.isPending}
+                onClick={() => recluster.mutate()}
+                title="Пересобрать открытые сюжеты без черновиков с текущим порогом"
+              >
+                <RefreshCw size={15} className={recluster.isPending ? "animate-spin" : ""} />
+                {recluster.isPending ? "Пересборка…" : "Пересобрать"}
+              </button>
+            )}
+            {allClusters.length > 0 && <button className="btn btn-danger" disabled={clearAll.isPending} title="Опубликованные сюжеты и сюжеты с черновиками сохранятся" onClick={() => window.confirm("Удалить все неопубликованные сюжеты без связанных черновиков? Опубликованные сюжеты и сюжеты с черновиками сохранятся. Материалы останутся в базе, но не будут повторно собраны в сюжеты.") && clearAll.mutate()}><Trash2 size={15} />{clearAll.isPending ? "Очищаем…" : "Очистить все"}</button>}
+          </>
+        }
       />
       <Tabs className="mb-2" tabs={TABS.map((t) => ({ id: t.id, label: t.label, count: counts[t.id] }))} value={tab} onChange={setTab} />
+      <PipelineMonitorCard projectId={project.id} compact />
 
       {/* Панель фильтров и сортировки */}
       <div className="bg-sunken/40 p-3 mb-4 rounded border border-rule/70 flex flex-col gap-2.5">
@@ -174,7 +199,7 @@ export default function Trends() {
               value={sortBy}
               onChange={(e) => setSortBy(e.target.value as any)}
             >
-              <option value="interest">Интересность (LLM)</option>
+              <option value="interest">По интересности</option>
               <option value="date">Свежие сначала</option>
               <option value="items">Больше материалов</option>
               <option value="sources">Больше источников</option>

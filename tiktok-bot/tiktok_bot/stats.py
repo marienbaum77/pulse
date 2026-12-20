@@ -56,11 +56,27 @@ async def sync(store, tiktok, now: float | None = None) -> int:
             status = await tiktok.publish_status(post["publish_id"])
         except Exception as e:
             log.info("publish status %s: %s", post["publish_id"], e)
-            status = {"post_ids": []}
+            continue
+        api_status = status.get("status")
+        status_by_api = {
+            "SEND_TO_USER_INBOX": "inbox",
+            "PUBLISH_COMPLETE": "published",
+            "FAILED": "failed",
+        }
+        bot_status = status_by_api.get(api_status, "processing")
+        store.mark(
+            post["chat_id"],
+            post["message_id"],
+            bot_status,
+            error=status.get("fail_reason") if bot_status == "failed" else None,
+            publish_id=post["publish_id"],
+            tiktok_status=api_status,
+        )
         if status["post_ids"]:
             store.update(post["chat_id"], post["message_id"], video_id=status["post_ids"][0])
         else:
-            left.append(post)
+            if bot_status != "failed":
+                left.append(post)
     if not tiktok.can_read_stats:
         return 0
     if left:

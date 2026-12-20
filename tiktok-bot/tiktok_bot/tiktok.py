@@ -3,6 +3,7 @@
 Вход — OAuth: бот даёт ссылку, после входа TikTok переадресует на TIKTOK_REDIRECT_URI с ?code=…, владелец присылает
 боту адрес из строки браузера. Страница по этому адресу может и не открыться — нужен только код в нём.
 Скоуп video.list (продукт Display API) открывает просмотры и лайки опубликованных роликов; без него бот только загружает."""
+import asyncio
 import secrets
 import time
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -13,6 +14,8 @@ SCOPES = "user.info.basic,video.upload,video.list"
 STATS_SCOPE = "video.list"
 SINGLE_CHUNK_LIMIT = 64 * 1024 * 1024  # до 64 МБ TikTok принимает файл одним куском
 CHUNK = 32 * 1024 * 1024  # больше — частями: кусок 5–64 МБ, последний вбирает остаток (до 128 МБ)
+STATUS_POLL_ATTEMPTS = 6
+STATUS_POLL_INTERVAL = 3
 VIDEO_FIELDS = "id,create_time,title,video_description,duration,share_url,view_count,like_count,comment_count,share_count"
 
 
@@ -122,6 +125,17 @@ class TikTok:
         data = await self._post("/v2/post/publish/status/fetch/", {"publish_id": publish_id}, "status")
         return {"status": data.get("status"), "fail_reason": data.get("fail_reason"),
                 "post_ids": [str(x) for x in data.get("publicaly_available_post_id") or []]}  # опечатка — в самом API
+
+    async def wait_for_upload(self, publish_id: str) -> dict:
+        """Дожидается подтверждения TikTok или возвращает последний промежуточный статус."""
+        result = {}
+        for attempt in range(STATUS_POLL_ATTEMPTS):
+            result = await self.publish_status(publish_id)
+            if result.get("status") in ("SEND_TO_USER_INBOX", "PUBLISH_COMPLETE", "FAILED"):
+                return result
+            if attempt + 1 < STATUS_POLL_ATTEMPTS:
+                await asyncio.sleep(STATUS_POLL_INTERVAL)
+        return result
 
     async def list_videos(self, max_count: int = 20) -> list[dict]:
         """Последние публичные ролики аккаунта, новые первыми (скоуп video.list)."""

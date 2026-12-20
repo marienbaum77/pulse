@@ -1,0 +1,31 @@
+{
+  "source": "backup_dump",
+  "backup_dump_path": "backups\\pulse-2026-11-30_1258.sql.gz",
+  "backup_dump_sha256": "033806aac6efef1290c2634f5d1d51ca38e67c2ace0986f77e231345bc1ecae9",
+  "project_topic": "Технологии: базы данных, облака, искусственный интеллект, инфраструктура и ИТ-инциденты, ии, программирование, компьютеры, игры",
+  "project_aspects": [
+    "СУБД",
+    "программирование",
+    "облака и DevOps",
+    "ИИ и ML",
+    "разработка",
+    "кибербезопасность",
+    "игры"
+  ],
+  "embed_model": "bge-m3:latest",
+  "llm_model": "qwen/qwen3.8-27b",
+  "excluded_rows": [
+    {
+      "cluster_id": 18178,
+      "title": "The PHP2Shell Vulnerability Heralds Cybersecurity Hell",
+      "split": "excluded"
+    }
+  ],
+  "total_project_clusters_for_rank_window": 4293,
+  "csv_path": "sample_data\\labeling_project1_labeled.csv",
+  "csv_sha256": "f1c490e2b41279acc718ff90d2c04512faf9d26a158a50e3415cee822d306b5a",
+  "frozen_dataset_file": "frozen_dataset_179.jsonl",
+  "frozen_dataset_sha256": "bf88d72e5471ea37861ffddfbe29035c9d357115cc24cc6e2845dc6df613da1d",
+  "frozen_embeddings_file": "frozen_embeddings_179.npz",
+  "frozen_embeddings_sha256": "53697d8349820e18243303ec815246b44cbf676331ec00291c76e49846a3bd02"
+}

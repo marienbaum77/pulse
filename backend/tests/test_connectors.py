@@ -9,7 +9,7 @@ import pytest
 from app.pipeline import connectors, scoring
 from app.pipeline.connectors import reddit, searx, site, telegram, youtube
 from app.pipeline.context import Block
-from app.pipeline.generate import automatic_review, blocks_prompt, content_format, decide_use_llm, render_system
+from app.pipeline.generate import automatic_review, blocks_prompt, content_format, decide_use_llm, default_prompt, render_system
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 CHAT = SimpleNamespace(supports_chat=True)
@@ -274,9 +274,16 @@ def test_content_format_prefers_video_for_curated_and_news_otherwise():
 
 
 def test_format_prompts_and_custom_template_override():
+    assert "Подача:" in default_prompt("news")
     assert "расшифровка видео" in render_system(PROJECT, 700, "video")
     assert "пост-разбор" in render_system(PROJECT, 700, "article")
     assert "новостного канала" in render_system(PROJECT, 700, "news")
+    for fmt in ("news", "video", "article", "post"):
+        prompt = render_system(PROJECT, 700, fmt)
+        assert "короткого лида" in prompt
+        assert "каждая следующая фраза должна объяснять" in prompt
+        assert "почему это важно читателю" in prompt
+        assert "Не упоминай название издания, редакции, автора" in prompt
     assert render_system({**PROJECT, "prompt_template": "Свой шаблон {topic}"}, 700, "video") == "Свой шаблон базы данных"
     blocks = [Block(1, 1, "Tech Channel", "How databases work", "https://youtu.be/x", ["Индексы ускоряют поиск."], T0, kind="video")]
     assert "рекомендацию этого видео" in blocks_prompt(blocks, "ru", 700, fmt="video")
@@ -287,6 +294,8 @@ def test_curated_auto_mode_uses_model_even_for_single_source():
     blocks = [Block(1, 1, "Tech Channel", "Видео о базах данных", "", ["Индексы ускоряют поиск по таблицам."], T0, kind="video")]
     assert decide_use_llm("auto", blocks, CHAT, "ru", "video") == (True, "llm")
     assert decide_use_llm("auto", blocks, CHAT, "ru", "news") == (False, "extractive")
+    assert decide_use_llm("auto", blocks, CHAT, "ru", "news", force_llm=True) == (True, "llm")
+    assert decide_use_llm("extractive", blocks, CHAT, "ru", "news", force_llm=True) == (False, "extractive")
 
 
 def test_single_source_curated_post_is_not_blocked_by_citation_coverage():

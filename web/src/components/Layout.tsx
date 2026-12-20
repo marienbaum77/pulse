@@ -5,6 +5,7 @@ import { BarChart3, CalendarClock, CalendarDays, FileText, LayoutDashboard, LogO
 import { api } from "../lib/api";
 import { useAuth, useLiveEvents, useProject, useTheme } from "../lib/context";
 import type { DraftListItem } from "../lib/types";
+import { SidebarPipelinePill } from "./PipelineMonitor";
 
 export function Layout() {
   const { user, logout, can } = useAuth();
@@ -124,6 +125,7 @@ export function Layout() {
 
         {/* Sidebar Footer */}
         <div className="px-4 py-3.5 border-t border-rule text-[13px] space-y-2.5">
+          <SidebarPipelinePill projectId={project?.id} />
           {/* Pulsing SSE Indicator */}
           <div className="flex items-center gap-2.5 text-muted text-[12px]" title="События приходят с сервера сразу, без обновления страницы">
             <span className="relative flex h-2 w-2 shrink-0">

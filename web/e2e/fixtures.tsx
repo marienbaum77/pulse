@@ -32,7 +32,6 @@ export const mockProject: Project = {
   language: "ru",
   tone: "informative",
   max_length: 1000,
-  article_max_length: 3000,
   prompt_template: "Standard",
   prompt_version: 1,
   generation_mode: "auto",

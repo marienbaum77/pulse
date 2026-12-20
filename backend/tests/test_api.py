@@ -89,6 +89,20 @@ async def test_editorial_flow_through_api():
     assert ch.status_code == 201
     edit = await ed.patch(f"/api/drafts/{did}", json={"title": "Свой заголовок"})
     assert edit.status_code == 200 and edit.json()["checks"]["edited"] is True
+    await db.execute(
+        "UPDATE drafts SET image_url = 'https://example.test/cover.jpg', "
+        "extra_images = '[\"https://example.test/one.jpg\", \"https://example.test/two.jpg\"]'::jsonb WHERE id = %s",
+        (did,),
+    )
+    cover = await ed.patch(f"/api/drafts/{did}", json={"remove_image": True})
+    assert cover.status_code == 200
+    assert cover.json()["image_url"] == "https://example.test/one.jpg"
+    assert cover.json()["extra_images"] == ["https://example.test/two.jpg"]
+    images = await ed.patch(f"/api/drafts/{did}", json={"remove_extra_image_index": 1})
+    assert images.status_code == 422
+    images = await ed.patch(f"/api/drafts/{did}", json={"remove_extra_image_index": 0})
+    assert images.status_code == 200 and images.json()["extra_images"] == []
+    assert (await ed.patch(f"/api/drafts/{did}", json={"remove_extra_image_index": 1})).status_code == 422
 
     first = await ed.post(f"/api/drafts/{did}/approve")
     second = await ed.post(f"/api/drafts/{did}/approve")  # двойной клик

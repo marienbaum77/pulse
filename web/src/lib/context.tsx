@@ -99,10 +99,12 @@ export function useTheme() {
 /* ---------- живые события (SSE) ---------- */
 const EVENT_KEYS: Record<string, string[]> = {
   generation: ["generation-queue", "dashboard", "drafts", "content-plan"],
-  pipeline: ["dashboard", "clusters", "cluster", "sources", "content-plan"],
-  draft: ["drafts", "draft", "dashboard", "clusters", "content-plan"],
-  publication: ["publications", "dashboard", "drafts", "draft", "content-plan", "stats"],
-  source: ["sources", "dashboard"],
+  pipeline: ["dashboard", "clusters", "cluster", "sources", "content-plan", "pipeline-status"],
+  pipeline_progress: ["pipeline-status", "dashboard"],
+  editorial: ["editorial-model", "dashboard"],
+  draft: ["drafts", "draft", "dashboard", "clusters", "content-plan", "editorial-model"],
+  publication: ["publications", "dashboard", "drafts", "draft", "content-plan", "stats", "editorial-model"],
+  source: ["sources", "dashboard", "pipeline-status"],
   discovery: ["discovery"],
   project: ["projects"],
 };

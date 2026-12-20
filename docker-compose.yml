@@ -20,6 +20,7 @@ x-backend: &backend
     EMBED_MODEL: ${EMBED_MODEL:-bge-m3}
     EMBED_BASE_URL: ${EMBED_BASE_URL:-http://ollama:11434/v1}
     EMBED_API_KEY: ${EMBED_API_KEY:-}
+    EMBED_BATCH_SIZE: ${EMBED_BATCH_SIZE:-64}
     IMAGE_CACHE_DIR: ${IMAGE_CACHE_DIR:-/var/cache/pulse/images}
     IMAGE_CACHE_MAX_MB: ${IMAGE_CACHE_MAX_MB:-500}
     IMAGE_CACHE_MAX_AGE_DAYS: ${IMAGE_CACHE_MAX_AGE_DAYS:-30}
@@ -83,15 +84,15 @@ services:
     restart: unless-stopped
     volumes: [ollama:/root/.ollama]
     environment:
-      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-4096}
-      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-1m}
+      OLLAMA_CONTEXT_LENGTH: ${OLLAMA_CONTEXT_LENGTH:-1024}
+      OLLAMA_FLASH_ATTENTION: ${OLLAMA_FLASH_ATTENTION:-true}
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:-15m}
       OLLAMA_MAX_LOADED_MODELS: ${OLLAMA_MAX_LOADED_MODELS:-1}
-      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-1}
-    # Для GPU NVIDIA раскомментируйте:
-    # deploy:
-    #   resources:
-    #     reservations:
-    #       devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
 
   # Метапоисковик для источников «Веб-поиск» и поиска видео YouTube. Порт наружу не публикуется: доступен только api и worker.
   searxng:

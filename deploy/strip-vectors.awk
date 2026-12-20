@@ -5,7 +5,7 @@ BEGIN {
   BS = sprintf("%c", 92)
   END_MARK = BS "."
   NULL_MARK = BS "N"
-  split("embedding centroid published_centroid topic_embedding", names, " ")
+  split("embedding title_embedding centroid published_centroid topic_embedding", names, " ")
   for (i in names) vec[names[i]] = 1
 }
 in_copy == 0 && /^COPY / {

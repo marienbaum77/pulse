@@ -297,7 +297,7 @@ export default function Sources() {
                   {typeof connectorPreview === "string" && <span className="block mt-1.5 text-[13px] text-bad">{connectorPreview}</span>}
                   {connectorPreview && typeof connectorPreview !== "string" && <ConnectorSample p={connectorPreview} />}
                 </Field>
-                <ConnectorOptionsFields kind={form.kind} value={form.value} options={form.options} onChange={patchOptions} mixed={project.content_profile === "mixed"} />
+                <ConnectorOptionsFields kind={form.kind} value={form.value} options={form.options} onChange={patchOptions} />
                 <Field label="Название" hint="Пусто — подставится автоматически (название канала, запрос или домен).">
                   <input className="field" value={form.name} maxLength={120} onChange={(e) => patch({ name: e.target.value })} placeholder={connectorPreview && typeof connectorPreview !== "string" ? connectorPreview.name : ""} />
                 </Field>
@@ -330,7 +330,7 @@ function ConnectorSample({ p }: { p: ConnectorPreview }) {
   );
 }
 
-function ConnectorOptionsFields({ kind, value, options, onChange, mixed }: { kind: ConnectorType; value: string; options: Options; onChange: (p: Partial<Options>) => void; mixed: boolean }) {
+function ConnectorOptionsFields({ kind, value, options, onChange }: { kind: ConnectorType; value: string; options: Options; onChange: (p: Partial<Options>) => void }) {
   // Для YouTube период имеет смысл только у поискового запроса: лента канала всегда отдаёт последние видео.
   const youtubeSearch = kind === "youtube" && !/youtube\.com|youtu\.be|^@|^UC[\w-]{22}$/i.test(value.trim());
   const timeRange = (kind === "web_search" || youtubeSearch) && (
@@ -372,15 +372,6 @@ function ConnectorOptionsFields({ kind, value, options, onChange, mixed }: { kin
             </>
           )}
         </div>
-      )}
-      {mixed && (
-        <Field label="Как отбирать материалы" hint="Проект смешанный: по умолчанию Telegram даёт новостные сюжеты, остальные коннекторы — подборочный контент.">
-          <select className="field" value={options.mode} onChange={(e) => onChange({ mode: e.target.value as Options["mode"] })}>
-            <option value="">По умолчанию для типа</option>
-            <option value="news">Как новости (сюжеты из нескольких источников)</option>
-            <option value="curated">Как подборку (каждый материал — кандидат)</option>
-          </select>
-        </Field>
       )}
     </>
   );

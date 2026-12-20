@@ -343,10 +343,55 @@ async def _page_media(url: str) -> dict:
     try:
         page = await fetch_html(url)
         found = analyze(page[0], page[1]) if page else {}
-        return {"images": found.get("images", []), "videos": found.get("videos", []), "og_image": found.get("og_image")}
+        return {
+            "images": found.get("images", []), "videos": found.get("videos", []),
+            "og_image": found.get("og_image"), "origin": found.get("origin"),
+        }
     except Exception as e:
         log.info("media page %s not loaded: %s", url, e)
         return {}
+
+
+def _video_url_key(url: str) -> tuple[str, str] | None:
+    parts = urlsplit(url)
+    if not parts.hostname or not parts.path:
+        return None
+    return parts.hostname.lower(), parts.path
+
+
+async def refresh_video_url(url: str, kind: str, citations: list[dict], primary: dict | str | None = None) -> str | None:
+    """Re-fetch source pages and return a still-valid URL for the same video asset."""
+    pages = []
+    primary_url = primary.get("url") if isinstance(primary, dict) else primary
+    if isinstance(primary_url, str):
+        pages.append(primary_url)
+    pages.extend(c.get("url") for c in citations if isinstance(c, dict) and isinstance(c.get("url"), str))
+
+    target = _video_url_key(url)
+    if not target:
+        return None
+    seen: set[str] = set()
+    for page_url in pages[:4]:
+        if page_url in seen:
+            continue
+        seen.add(page_url)
+        page_media = await _page_media(page_url)
+        source_pages = [page_media]
+        origin = page_media.get("origin")
+        if origin and origin not in seen:
+            seen.add(origin)
+            source_pages.append(await _page_media(origin))
+        for source in source_pages:
+            for video in source.get("videos", []):
+                candidate = video.get("url")
+                if video.get("kind", "video") != kind or not isinstance(candidate, str) or _video_url_key(candidate) != target:
+                    continue
+                try:
+                    await download_video(candidate, kind, body=False)
+                except (httpx.HTTPError, ValueError):
+                    continue
+                return candidate
+    return None
 
 
 async def post_media(citations: list[dict], primary: dict | None = None) -> dict:
@@ -366,6 +411,7 @@ async def post_media(citations: list[dict], primary: dict | None = None) -> dict
     media = await _analyzed(main["item_id"], main["url"], main.get("title", ""), main.get("media"))
     changed = False
     origin = media.get("origin")
+    cached_origin_media = "origin_media" in media
     if origin and "origin_media" not in media:
         media["origin_media"] = await _page_media(origin)
         changed = True
@@ -375,6 +421,14 @@ async def post_media(citations: list[dict], primary: dict | None = None) -> dict
     if repo and repo != main["url"] and (media.get("repo_media") or {}).get("url") != repo:
         media["repo_media"] = {"url": repo, **await _page_media(repo)}
         changed = True
+    elif repo and (repo_cache := media.get("repo_media") or {}).get("videos"):
+        if not await pick_video(repo_cache["videos"]):
+            media["repo_media"] = {"url": repo, **await _page_media(repo)}
+            changed = True
+    if origin and cached_origin_media and (origin_cache := media.get("origin_media") or {}).get("videos"):
+        if not await pick_video(origin_cache["videos"]):
+            media["origin_media"] = await _page_media(origin)
+            changed = True
     if changed:
         await db.execute("UPDATE items SET meta = meta || jsonb_build_object('media', %s::jsonb) WHERE id = %s", (Jsonb(media), main["item_id"]))
     from_origin = media.get("origin_media") or {}

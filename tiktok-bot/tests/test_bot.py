@@ -115,10 +115,12 @@ def test_extract_code_from_redirect_address():
     assert extract_code("просто текст") == (None, None)
 
 
-async def test_oauth_and_inbox_upload(tmp_path):
+async def test_oauth_and_inbox_upload(tmp_path, monkeypatch):
     calls = []
+    status_calls = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal status_calls
         calls.append((request.method, str(request.url), request.headers.get("content-range")))
         if request.url.path == "/v2/oauth/token/":
             form = dict(x.split("=") for x in request.content.decode().split("&"))
@@ -131,8 +133,16 @@ async def test_oauth_and_inbox_upload(tmp_path):
             return httpx.Response(200, json={"data": {"publish_id": "p1", "upload_url": "https://upload.test/u"}, "error": {"code": "ok"}})
         if request.url.host == "upload.test":
             return httpx.Response(201)
+        if request.url.path == "/v2/post/publish/status/fetch/":
+            status_calls += 1
+            state = "PROCESSING_UPLOAD" if status_calls == 1 else "SEND_TO_USER_INBOX"
+            return httpx.Response(200, json={"data": {"status": state}, "error": {"code": "ok"}})
         return httpx.Response(404)
 
+    async def no_wait(_seconds):
+        return None
+
+    monkeypatch.setattr("tiktok_bot.tiktok.asyncio.sleep", no_wait)
     store = Store(tmp_path / "s.db")
     tt = TikTok(cfg(), store, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
     url = tt.auth_url()
@@ -142,6 +152,8 @@ async def test_oauth_and_inbox_upload(tmp_path):
     assert tt.authorized
     assert await tt.upload_to_inbox(b"123456789") == "p1"
     assert calls[-1] == ("PUT", "https://upload.test/u", "bytes 0-8/9")
+    assert (await tt.wait_for_upload("p1"))["status"] == "SEND_TO_USER_INBOX"
+    assert status_calls == 2
 
     store.set("tiktok_tokens", {**store.get("tiktok_tokens"), "expires_at": 0})  # сутки прошли — токен обновляется сам
     assert await tt.access_token() == "at-refresh_token"
@@ -168,13 +180,17 @@ class FakeTikTok:
     configured = True
     can_read_stats = False
 
-    def __init__(self, authorized=True):
+    def __init__(self, authorized=True, upload_status="SEND_TO_USER_INBOX"):
         self.authorized = authorized
         self.uploads = []
+        self.upload_status = upload_status
 
     async def upload_to_inbox(self, video):
         self.uploads.append(video)
         return "p1"
+
+    async def wait_for_upload(self, publish_id):
+        return {"status": self.upload_status, "post_ids": [], "fail_reason": "video processing failed" if self.upload_status == "FAILED" else None}
 
 
 @pytest.fixture
@@ -204,7 +220,7 @@ async def test_only_forwarded_posts_become_videos(tmp_path, no_render):
     await bot.handle(_forward(2, post))
     assert tt.uploads == [b"MP4"]
     [(chat, data, caption)] = tg.videos
-    assert chat == 7 and "во «Входящих» TikTok" in caption and "Подпись:\nModal запускает" in caption
+    assert chat == 7 and "TikTok подтвердил ролик во «Входящих»" in caption and "Подпись:\nModal запускает" in caption
     assert store.recent(1)[0]["message_id"] == 10  # номер поста в канале, а не пересылки
 
     await bot.handle(_forward(3, post))  # переслали ещё раз — ещё один ролик
@@ -213,6 +229,20 @@ async def test_only_forwarded_posts_become_videos(tmp_path, no_render):
     assert len(tt.uploads) == 3
     await bot.handle(_forward(5, post, sender=999))  # пересылка от чужого
     assert len(tt.uploads) == 3
+
+
+async def test_failed_tiktok_processing_is_not_reported_as_inbox(tmp_path, no_render):
+    tg, tt, store = FakeTelegram(), FakeTikTok(upload_status="FAILED"), Store(tmp_path / "s.db")
+    bot = bot_main.Bot(cfg(), tg, tt, store)
+    post = {"message_id": 10, "chat": {"id": -100, "username": "pulse_itnews"}, "text": PULSE_POST}
+
+    await bot.handle(_forward(2, post))
+
+    row = store.recent(1)[0]
+    assert row["status"] == "failed" and row["tiktok_status"] == "FAILED"
+    assert row["error"] == "video processing failed"
+    assert "не обработал ролик" in tg.videos[-1][2]
+    assert "во «Входящих»" not in tg.videos[-1][2]
 
 
 async def test_owner_commands_and_strangers(tmp_path, no_render):
@@ -420,6 +450,25 @@ async def test_stats_sync_finds_published_videos_and_exports_csv(tmp_path):
     assert first["telegram_url"] == "https://t.me/pulse_itnews/10" and first["kind"] == "video" and first["format"] == "shot"
     assert (first["views_1h"], first["views_6h"], first["views_24h"], first["last_views"]) == ("50", "400", "", "400")
     assert first["publish_delay_hours"] == "1.8" and first["tiktok_url"].endswith("/111")
+
+
+async def test_stats_sync_records_tiktok_processing_failure(tmp_path):
+    store = Store(tmp_path / "s.db")
+    store.mark(-100, 10, "processing", title="Проверка ролика", publish_id="p1", uploaded_at=1000)
+
+    class FailedTikTok:
+        can_read_stats = False
+
+        async def publish_status(self, publish_id):
+            assert publish_id == "p1"
+            return {"status": "FAILED", "fail_reason": "video processing failed", "post_ids": []}
+
+    assert await stats_mod.sync(store, FailedTikTok(), now=2000) == 0
+    row = store.recent(1)[0]
+    assert row["status"] == "failed"
+    assert row["tiktok_status"] == "FAILED"
+    assert row["error"] == "video processing failed"
+    assert store.awaiting_video(0) == []
 
 
 async def test_export_command_and_status_with_stats(tmp_path, no_render):

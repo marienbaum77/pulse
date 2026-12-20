@@ -1,0 +1,417 @@
+{
+  "clustering_dataset": "sample_data\\demo_news_hard.jsonl",
+  "clustering_dataset_note": "Синтетический демонстрационный корпус (62 материала, 19 событий); хронологическое разбиение по событиям (0 общих событий между dev и test), strict_guards=True, текст title+lead[:250].",
+  "taste_dataset": "docs/thesis_figures/frozen_dataset_179.jsonl (dev=126, test=53, 10 позитивов, tie-aware AP/P@K)",
+  "hardware_env": {
+    "python": "3.14.0",
+    "platform": "Windows-10-10.0.19045-SP0",
+    "cpu": "Intel64 Family 6 Model 151 Stepping 5, GenuineIntel",
+    "cpu_count": 8,
+    "numpy": "2.4.2",
+    "sklearn": "1.8.0"
+  },
+  "models": {
+    "bge_m3_prod_250": {
+      "label": "bge-m3 (Ollama, 1 вект. 250 зн.)",
+      "dim": 1024,
+      "speed_250_ips": 7.09,
+      "speed_title_ips": 12.25,
+      "clustering": {
+        "split": {
+          "method": "chronological_event_grouped",
+          "dev_n": 28,
+          "test_n": 34,
+          "dev_events": 9,
+          "test_events": 10,
+          "dev_multi_events": 4,
+          "test_multi_events": 5,
+          "shared_events": 0,
+          "dev_event_names": [
+            "aerocloud",
+            "noise-2",
+            "noise-3",
+            "noise-4",
+            "noise-7",
+            "noise-9",
+            "polardb",
+            "vesta",
+            "zenit"
+          ],
+          "test_event_names": [
+            "aerocloud-price",
+            "hackathon",
+            "karta",
+            "noise-0",
+            "noise-1",
+            "noise-5",
+            "noise-6",
+            "noise-8",
+            "pochta",
+            "tundradb"
+          ]
+        },
+        "strict_guards": true,
+        "threshold_from_dev": 0.65,
+        "dev": {
+          "bcubed_p": 1.0,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 1.0,
+          "nmi": 1.0,
+          "ari": 1.0,
+          "clusters": 9
+        },
+        "test": {
+          "bcubed_p": 0.9496,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 0.9741,
+          "nmi": 0.9787,
+          "ari": 0.9528,
+          "clusters": 9
+        },
+        "all": {
+          "bcubed_p": 0.9724,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 0.986,
+          "nmi": 0.9912,
+          "ari": 0.9749,
+          "clusters": 18
+        },
+        "batch_baseline_test": {
+          "threshold_from_dev": 0.7,
+          "bcubed_p": 0.8235,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 0.9032,
+          "nmi": 0.9357,
+          "ari": 0.7593,
+          "clusters": 9
+        }
+      },
+      "taste": {
+        "dim": 1024,
+        "cv_roc_auc": 0.576872,
+        "cv_roc_auc_ci95": [
+          0.415498,
+          0.710047
+        ],
+        "safety_fuse_triggered": true,
+        "scores_constant": false,
+        "ap": 0.758609,
+        "ap_ci95": [
+          0.552497,
+          0.940042
+        ],
+        "roc_auc": 0.853488,
+        "roc_auc_ci95": [
+          0.686047,
+          0.972093
+        ],
+        "p_at_5": 1.0,
+        "p_at_10": 0.6,
+        "fpr_at_8": 0.0,
+        "brier_score": 0.145871
+      }
+    },
+    "bge_m3_dual_1200": {
+      "label": "bge-m3 (Ollama, 2 вект. 1200 зн.)",
+      "dim": 1024,
+      "speed_1200_ips": 7.11,
+      "speed_title_ips": 12.25,
+      "clustering": {
+        "split": {
+          "method": "chronological_event_grouped",
+          "dev_n": 28,
+          "test_n": 34,
+          "dev_events": 9,
+          "test_events": 10,
+          "dev_multi_events": 4,
+          "test_multi_events": 5,
+          "shared_events": 0,
+          "dev_event_names": [
+            "aerocloud",
+            "noise-2",
+            "noise-3",
+            "noise-4",
+            "noise-7",
+            "noise-9",
+            "polardb",
+            "vesta",
+            "zenit"
+          ],
+          "test_event_names": [
+            "aerocloud-price",
+            "hackathon",
+            "karta",
+            "noise-0",
+            "noise-1",
+            "noise-5",
+            "noise-6",
+            "noise-8",
+            "pochta",
+            "tundradb"
+          ]
+        },
+        "strict_guards": true,
+        "threshold_from_dev": 0.65,
+        "dev": {
+          "bcubed_p": 1.0,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 1.0,
+          "nmi": 1.0,
+          "ari": 1.0,
+          "clusters": 9
+        },
+        "test": {
+          "bcubed_p": 0.9496,
+          "bcubed_r": 0.951,
+          "bcubed_f1": 0.9503,
+          "nmi": 0.9595,
+          "ari": 0.9108,
+          "clusters": 10
+        },
+        "all": {
+          "bcubed_p": 0.9724,
+          "bcubed_r": 0.9731,
+          "bcubed_f1": 0.9727,
+          "nmi": 0.9831,
+          "ari": 0.9531,
+          "clusters": 19
+        },
+        "batch_baseline_test": {
+          "threshold_from_dev": 0.7,
+          "bcubed_p": 0.8235,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 0.9032,
+          "nmi": 0.9357,
+          "ari": 0.7593,
+          "clusters": 9
+        }
+      },
+      "taste": {
+        "dim": 1024,
+        "cv_roc_auc": 0.576872,
+        "cv_roc_auc_ci95": [
+          0.415498,
+          0.710047
+        ],
+        "safety_fuse_triggered": true,
+        "scores_constant": false,
+        "ap": 0.758609,
+        "ap_ci95": [
+          0.552497,
+          0.940042
+        ],
+        "roc_auc": 0.853488,
+        "roc_auc_ci95": [
+          0.686047,
+          0.972093
+        ],
+        "p_at_5": 1.0,
+        "p_at_10": 0.6,
+        "fpr_at_8": 0.0,
+        "brier_score": 0.145871
+      }
+    },
+    "minilm_l12_v2": {
+      "label": "paraphrase-multilingual-MiniLM-L12-v2 (384d, CPU)",
+      "model_id": "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+      "dim": 384,
+      "speed_250_ips": 57.16,
+      "speed_title_ips": 178.18,
+      "clustering": {
+        "split": {
+          "method": "chronological_event_grouped",
+          "dev_n": 28,
+          "test_n": 34,
+          "dev_events": 9,
+          "test_events": 10,
+          "dev_multi_events": 4,
+          "test_multi_events": 5,
+          "shared_events": 0,
+          "dev_event_names": [
+            "aerocloud",
+            "noise-2",
+            "noise-3",
+            "noise-4",
+            "noise-7",
+            "noise-9",
+            "polardb",
+            "vesta",
+            "zenit"
+          ],
+          "test_event_names": [
+            "aerocloud-price",
+            "hackathon",
+            "karta",
+            "noise-0",
+            "noise-1",
+            "noise-5",
+            "noise-6",
+            "noise-8",
+            "pochta",
+            "tundradb"
+          ]
+        },
+        "strict_guards": true,
+        "threshold_from_dev": 0.45,
+        "dev": {
+          "bcubed_p": 1.0,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 1.0,
+          "nmi": 1.0,
+          "ari": 1.0,
+          "clusters": 9
+        },
+        "test": {
+          "bcubed_p": 0.9496,
+          "bcubed_r": 0.951,
+          "bcubed_f1": 0.9503,
+          "nmi": 0.9595,
+          "ari": 0.9108,
+          "clusters": 10
+        },
+        "all": {
+          "bcubed_p": 0.9724,
+          "bcubed_r": 0.9731,
+          "bcubed_f1": 0.9727,
+          "nmi": 0.9831,
+          "ari": 0.9531,
+          "clusters": 19
+        },
+        "batch_baseline_test": {
+          "threshold_from_dev": 0.55,
+          "bcubed_p": 0.7828,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 0.8782,
+          "nmi": 0.9059,
+          "ari": 0.6973,
+          "clusters": 8
+        }
+      },
+      "taste": {
+        "dim": 384,
+        "cv_roc_auc": 0.513369,
+        "cv_roc_auc_ci95": [
+          0.358479,
+          0.665188
+        ],
+        "safety_fuse_triggered": true,
+        "scores_constant": false,
+        "ap": 0.753842,
+        "ap_ci95": [
+          0.524092,
+          0.953846
+        ],
+        "roc_auc": 0.836047,
+        "roc_auc_ci95": [
+          0.65093,
+          0.986047
+        ],
+        "p_at_5": 1.0,
+        "p_at_10": 0.6,
+        "fpr_at_8": 0.0,
+        "brier_score": 0.225156
+      }
+    },
+    "potion_128m": {
+      "label": "minishlab/potion-multilingual-128M (256d, CPU)",
+      "model_id": "minishlab/potion-multilingual-128M",
+      "dim": 256,
+      "speed_250_ips": 10725.53,
+      "speed_title_ips": 17512.15,
+      "clustering": {
+        "split": {
+          "method": "chronological_event_grouped",
+          "dev_n": 28,
+          "test_n": 34,
+          "dev_events": 9,
+          "test_events": 10,
+          "dev_multi_events": 4,
+          "test_multi_events": 5,
+          "shared_events": 0,
+          "dev_event_names": [
+            "aerocloud",
+            "noise-2",
+            "noise-3",
+            "noise-4",
+            "noise-7",
+            "noise-9",
+            "polardb",
+            "vesta",
+            "zenit"
+          ],
+          "test_event_names": [
+            "aerocloud-price",
+            "hackathon",
+            "karta",
+            "noise-0",
+            "noise-1",
+            "noise-5",
+            "noise-6",
+            "noise-8",
+            "pochta",
+            "tundradb"
+          ]
+        },
+        "strict_guards": true,
+        "threshold_from_dev": 0.55,
+        "dev": {
+          "bcubed_p": 1.0,
+          "bcubed_r": 1.0,
+          "bcubed_f1": 1.0,
+          "nmi": 1.0,
+          "ari": 1.0,
+          "clusters": 9
+        },
+        "test": {
+          "bcubed_p": 0.9235,
+          "bcubed_r": 0.8137,
+          "bcubed_f1": 0.8652,
+          "nmi": 0.8996,
+          "ari": 0.7858,
+          "clusters": 12
+        },
+        "all": {
+          "bcubed_p": 0.9581,
+          "bcubed_r": 0.8978,
+          "bcubed_f1": 0.927,
+          "nmi": 0.9568,
+          "ari": 0.8916,
+          "clusters": 21
+        },
+        "batch_baseline_test": {
+          "threshold_from_dev": 0.55,
+          "bcubed_p": 0.8279,
+          "bcubed_r": 0.8725,
+          "bcubed_f1": 0.8497,
+          "nmi": 0.8794,
+          "ari": 0.7355,
+          "clusters": 9
+        }
+      },
+      "taste": {
+        "dim": 256,
+        "cv_roc_auc": 0.5,
+        "cv_roc_auc_ci95": [
+          0.353213,
+          0.639641
+        ],
+        "safety_fuse_triggered": true,
+        "scores_constant": true,
+        "ap": 0.188679,
+        "ap_ci95": [
+          0.188679,
+          0.188679
+        ],
+        "roc_auc": 0.5,
+        "roc_auc_ci95": [
+          0.5,
+          0.5
+        ],
+        "p_at_5": 0.188679,
+        "p_at_10": 0.188679,
+        "fpr_at_8": 0.0,
+        "brier_score": 0.25
+      }
+    }
+  }
+}

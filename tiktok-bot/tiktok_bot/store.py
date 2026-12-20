@@ -8,7 +8,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS posts (
   chat_id INTEGER NOT NULL,
   message_id INTEGER NOT NULL,
-  status TEXT NOT NULL,           -- rendered | inbox | failed | skipped (paused — у старых записей)
+  status TEXT NOT NULL,           -- rendered | processing | inbox | published | failed | skipped
   publish_id TEXT,
   error TEXT,
   title TEXT,
@@ -35,6 +35,7 @@ POST_COLUMNS = {
     "video_id": "TEXT",             # id опубликованного ролика в TikTok
     "tiktok_created_at": "REAL",    # когда владелец его опубликовал
     "tiktok_url": "TEXT",
+    "tiktok_status": "TEXT",        # последний статус обработки из Content Posting API
 }
 
 
@@ -92,7 +93,8 @@ class Store:
 
     def awaiting_video(self, since: float) -> list[sqlite3.Row]:
         """Ролики во «Входящих», про которые ещё неизвестно, опубликовал ли их владелец."""
-        return self.db.execute("SELECT * FROM posts WHERE publish_id IS NOT NULL AND video_id IS NULL AND uploaded_at >= ? "
+        return self.db.execute("SELECT * FROM posts WHERE publish_id IS NOT NULL AND video_id IS NULL "
+                               "AND status != 'failed' AND uploaded_at >= ? "
                                "ORDER BY uploaded_at", (since,)).fetchall()
 
     def tracked(self, since: float) -> list[sqlite3.Row]:

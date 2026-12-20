@@ -207,22 +207,25 @@ async def test_api_regenerates_model_aspects_only_until_edited():
     assert r.status_code == 201, r.text
     pid = r.json()["id"]
     queued = "SELECT count(*) AS n FROM jobs WHERE kind = 'generate_aspects' AND status = 'queued'"
-    assert (await db.fetchone(queued))["n"] == 1
+    reprocess_queued = "SELECT count(*) AS n FROM jobs WHERE kind = 'process_project' AND status = 'queued'"
+    assert (await db.fetchone(queued))["n"] == 0
     await db.execute("DELETE FROM jobs")
     await db.execute("UPDATE projects SET topic_aspects = %s, topic_aspects_auto = true WHERE id = %s", (Jsonb(["СУБД", "SQL-запросы"]), pid))
 
     def body(**over):
         return {"name": "Канал", "topic": "Базы данных", "topic_aspects": ["СУБД", "SQL-запросы"], **over}
 
-    # Тема та же — аспекты модели остаются.
+    # Тема та же — аспекты модели остаются, лишняя пересборка не ставится.
     r = await ed.put(f"/api/projects/{pid}", json=body())
     assert r.json()["topic_aspects"] == ["СУБД", "SQL-запросы"] and r.json()["topic_aspects_auto"] is True
     assert (await db.fetchone(queued))["n"] == 0
+    assert (await db.fetchone(reprocess_queued))["n"] == 0
 
-    # Тема сменилась — аспекты прежней темы убраны, модель составит новые.
+    # Тема сменилась — устаревшие автоаспекты убраны, пересчёт идёт по новой теме без LLM-генерации аспектов.
     r = await ed.put(f"/api/projects/{pid}", json=body(topic="Облачная инфраструктура"))
     assert r.json()["topic_aspects"] == [] and r.json()["topic_aspects_auto"] is False
-    assert (await db.fetchone(queued))["n"] == 1
+    assert (await db.fetchone(queued))["n"] == 0
+    assert (await db.fetchone(reprocess_queued))["n"] == 1
 
     # Правка вручную отключает автообновление: при следующей смене темы аспекты остаются.
     await db.execute("UPDATE projects SET topic_aspects = %s, topic_aspects_auto = true WHERE id = %s", (Jsonb(["СУБД", "SQL-запросы"]), pid))
@@ -230,6 +233,7 @@ async def test_api_regenerates_model_aspects_only_until_edited():
     assert r.json()["topic_aspects_auto"] is False
     r = await ed.put(f"/api/projects/{pid}", json=body(topic="Базы данных", topic_aspects=["СУБД", "индексы"]))
     assert r.json()["topic_aspects"] == ["СУБД", "индексы"]
+    assert (await db.fetchone(queued))["n"] == 0
     await ed.aclose()
 
 

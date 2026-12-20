@@ -202,7 +202,7 @@ def test_spread_sentences_keeps_short_article_and_samples_the_whole_long_one():
 async def test_longread_from_one_source_is_read_whole_and_written_as_article():
     """Аналитика начинается с новости: по 12 фразам первых 40 модель писала заметку про новость, а не про статью."""
     pid = await make_project()
-    await db.execute("UPDATE projects SET article_max_length = 1200 WHERE id = %s", (pid,))
+    await db.execute("UPDATE projects SET max_length = 900 WHERE id = %s", (pid,))
     intro = "Китай предложил пороги для экспорта AI-агентов: 20 подзадач, 60 агентов и 200 инструментов. " * 5
     middle = " ".join(f"Бенчмарк номер {n} измеряет агентов по-своему, и результаты нельзя сравнить напрямую." for n in range(80))
     text = f"{intro}{middle} Вывод автора: силу агента нельзя измерить одной цифрой."
@@ -223,8 +223,8 @@ async def test_longread_from_one_source_is_read_whole_and_written_as_article():
             Chat.seen.append((system, user, kw))
             return "Почему агентов трудно сравнивать\n\nБенчмарки меряют разное, и одной цифры для силы агента нет [1]."
 
-    res = await generate_for_clusters(project, [cluster["id"]], "post", Chat())
+    res = await generate_for_clusters(project, [cluster["id"]], "post", Chat(), force_llm=True)
     system, user, kw = Chat.seen[0]
-    assert "Напиши пост-разбор этой статьи" in user and "строго до 1200 символов" in user
-    assert kw["max_tokens"] >= 900 and res["checks"]["format"] == "article" and res["max_length"] == 1200
-
+    assert "Напиши пост-разбор этой статьи" in user and "строго до 900 символов" in user
+    assert "Это новая редакция черновика" in user
+    assert kw["max_tokens"] >= 750 and res["checks"]["format"] == "article" and res["max_length"] == 900

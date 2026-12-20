@@ -118,10 +118,15 @@ class OpenAICompatProvider:
             self._embed_client = self._client
 
     async def embed(self, texts: list[str], project_id: int | None = None) -> np.ndarray:
-        vectors: list[list[float]] = []
+        if not texts:
+            return np.asarray([], dtype=np.float32)
         batch_size = get_settings().embed_batch_size
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
+        # Группировка по длине уменьшает паддинг и пиковое выделение буфера в Ollama при > 1 батча.
+        order = sorted(range(len(texts)), key=lambda i: len(texts[i])) if len(texts) > batch_size else None
+        ordered = [texts[i] for i in order] if order is not None else texts
+        vectors: list[list[float]] = []
+        for i in range(0, len(ordered), batch_size):
+            batch = ordered[i : i + batch_size]
             t0 = time.monotonic()
             try:
                 r = await _post_with_retry(self._embed_client, "/embeddings", {"model": self.embed_model, "input": batch})
@@ -135,7 +140,12 @@ class OpenAICompatProvider:
                 detail = _provider_error_detail(e, get_settings().llm_timeout)
                 await _log_call(project_id, "embed", self.embed_model, None, None, int(elapsed * 1000), False, detail)
                 raise LLMUnavailable(f"Ошибка эмбеддингов ({self.embed_model}, {elapsed:.1f} с): {detail}") from e
-        return np.asarray(vectors, dtype=np.float32)
+        if order is None:
+            return np.asarray(vectors, dtype=np.float32)
+        out = np.empty((len(texts), len(vectors[0])), dtype=np.float32)
+        for pos, orig_idx in enumerate(order):
+            out[orig_idx] = vectors[pos]
+        return out
 
     async def chat(self, system: str, user: str, *, max_tokens: int = 700, temperature: float = 0.3, project_id: int | None = None) -> str:
         if not self.supports_chat:

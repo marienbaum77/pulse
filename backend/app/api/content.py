@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from .. import db, events, jobs, publisher
 from ..images import ImageUnavailable, get_image
-from ..pipeline import drafts_service, media
+from ..pipeline import drafts_service, editorial_model, media
 from ..pipeline.generate import automatic_review, check_text, default_image_urls
 from ..pipeline.ingest import import_manual
 from ..pipeline.process import clear_clusters
@@ -125,18 +125,26 @@ async def get_cluster(cid: int, user=Depends(viewer)):
 
 @router.post("/clusters/{cid}/exclude")
 async def exclude_cluster(cid: int, user=Depends(editor)):
-    n = await db.execute("UPDATE clusters SET state = 'excluded' WHERE id = %s AND state IN ('open','closed','published')", (cid,))
-    if not n:
+    row = await db.fetchone(
+        "UPDATE clusters SET state = 'excluded' WHERE id = %s AND state IN ('open','closed','published') RETURNING project_id",
+        (cid,),
+    )
+    if not row:
         raise HTTPException(409, "Сюжет нельзя исключить в текущем состоянии")
+    await editorial_model.register_editorial_action(row["project_id"])
     await audit(user, "exclude", "cluster", cid)
     return {"ok": True}
 
 
 @router.post("/clusters/{cid}/reopen")
 async def reopen_cluster(cid: int, user=Depends(editor)):
-    n = await db.execute("UPDATE clusters SET state = 'open' WHERE id = %s AND state = 'excluded'", (cid,))
-    if not n:
+    row = await db.fetchone(
+        "UPDATE clusters SET state = 'open' WHERE id = %s AND state = 'excluded' RETURNING project_id",
+        (cid,),
+    )
+    if not row:
         raise HTTPException(409, "Сюжет не был исключён")
+    await events.notify("editorial", project_id=row["project_id"])
     return {"ok": True}
 
 
@@ -163,6 +171,7 @@ class DraftPatch(BaseModel):
     remove_image: bool = False
     remove_video: bool = False  # пост выйдет с картинкой вместо видео
     remove_extra_images: bool = False  # пост выйдет с одной картинкой, а не альбомом
+    remove_extra_image_index: int | None = Field(None, ge=0)
     remove_reply: bool = False  # пост выйдет отдельным сообщением, а не ответом на прежний
     image_item_id: int | None = None  # заменить картинку на картинку одного из источников этого черновика
 
@@ -274,7 +283,7 @@ async def get_draft(did: int, user=Depends(viewer)):
 
 @router.patch("/drafts/{did}")
 async def edit_draft(did: int, body: DraftPatch, user=Depends(editor)):
-    d = await db.fetchone("SELECT status, citations, checks, params, body, title, project_id, kind, image_url, cluster_ids FROM drafts WHERE id = %s", (did,))
+    d = await db.fetchone("SELECT status, citations, checks, params, body, title, project_id, kind, image_url, extra_images, cluster_ids FROM drafts WHERE id = %s", (did,))
     if not d:
         raise HTTPException(404, "Черновик не найден")
     if d["status"] not in ("pending_review", "rejected", "failed"):
@@ -294,20 +303,27 @@ async def edit_draft(did: int, body: DraftPatch, user=Depends(editor)):
             project["language"], fmt=fmt if d["kind"] == "post" else "news",
         )
     new_image = d["image_url"]
+    extra_images = list(d["extra_images"] or [])
     if body.remove_image:
-        new_image = None
+        new_image = extra_images.pop(0) if extra_images else None
     elif body.image_item_id is not None:
         new_image = next((c["image_url"] for c in d["citations"] if c["item_id"] == body.image_item_id and c.get("image_url")), None)
         if new_image is None:
             raise HTTPException(422, "У этого источника нет картинки")
         if new_image in await default_image_urls([new_image]):
             raise HTTPException(422, "Это служебная картинка сайта, а не иллюстрация статьи")
+    if body.remove_extra_images:
+        extra_images = []
+    elif body.remove_extra_image_index is not None:
+        if body.remove_extra_image_index >= len(extra_images):
+            raise HTTPException(422, "Иллюстрация уже удалена или не найдена")
+        extra_images.pop(body.remove_extra_image_index)
     row = await db.fetchone(
         "UPDATE drafts SET title = COALESCE(%s, title), body = %s, checks = %s, image_url = %s, "
         "video_url = CASE WHEN %s THEN NULL ELSE video_url END, "
         "reply_to_draft_id = CASE WHEN %s THEN NULL ELSE reply_to_draft_id END, "
-        "extra_images = CASE WHEN %s THEN '[]'::jsonb ELSE extra_images END, updated_at = now() WHERE id = %s RETURNING *",
-        (body.title, new_body, Jsonb(checks), new_image, body.remove_video, body.remove_reply, body.remove_extra_images, did),
+        "extra_images = %s, updated_at = now() WHERE id = %s RETURNING *",
+        (body.title, new_body, Jsonb(checks), new_image, body.remove_video, body.remove_reply, Jsonb(extra_images), did),
     )
     await audit(user, "edit", "draft", did)
     return row
@@ -355,7 +371,16 @@ async def regenerate_draft(did: int, user=Depends(editor)):
     if d["status"] not in ("pending_review", "failed", "rejected"):
         raise HTTPException(409, "Этот черновик уже утверждён")
     await drafts_service.reject(did, reopen_clusters=True)
-    job = await jobs.enqueue("generate", {"project_id": d["project_id"], "kind": d["kind"], "cluster_ids": d["cluster_ids"], "user_id": user["id"]})
+    job = await jobs.enqueue(
+        "generate",
+        {
+            "project_id": d["project_id"],
+            "kind": d["kind"],
+            "cluster_ids": d["cluster_ids"],
+            "user_id": user["id"],
+            "force_llm": True,
+        },
+    )
     return {"job_id": job}
 
 

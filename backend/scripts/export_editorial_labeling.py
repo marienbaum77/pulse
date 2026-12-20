@@ -208,12 +208,17 @@ def merge_labeled_with_sidecar(labeled_path: Path, sidecar_path: Path) -> tuple[
         if label2_str in {"0", "1"}:
             y1.append(label)
             y2.append(int(label2_str))
-        merged.append({
+        item = {
             **meta,
             "label": label,
             "source_kind": "editor_approved" if label else "editor_rejected",
-            "sample_weight": 3.0,
-        })
+            "sample_weight": 1.0,
+        }
+        if row.get("split"):
+            item["split"] = str(row["split"]).strip()
+        if row.get("event_group"):
+            item["event_group"] = str(row["event_group"]).strip()
+        merged.append(item)
     kappa = cohen_kappa(y1, y2) if len(y1) >= 2 else None
     return merged, kappa
 
@@ -236,12 +241,18 @@ async def apply_labels_to_project(project_id: int, merged: list[dict], *, train:
             if not hook:
                 continue
             vec = cluster["vector"] if cluster.get("vector_source") == "title" else None
+            ts = str(row.get("published_at") or row.get("created_at") or "")
             meta = {
                 "manual_label": True,
                 "vector_source": "title" if vec is not None else "missing",
-                "published_at": str(row.get("created_at") or ""),
+                "published_at": ts,
+                "decided_at": ts,
             }
-            if vec is None:
+            if row.get("split"):
+                meta["split"] = str(row["split"]).strip()
+            if row.get("event_group"):
+                meta["event_group"] = str(row["event_group"]).strip()
+            if vec is None or meta.get("split") == "excluded":
                 meta["excluded"] = True
             await editorial_model._upsert_example(
                 project_id,
@@ -249,7 +260,7 @@ async def apply_labels_to_project(project_id: int, merged: list[dict], *, train:
                     "label": int(row["label"]),
                     "source_kind": "editor_approved" if int(row["label"]) == 1 else "editor_rejected",
                     "hook_text": hook,
-                    "sample_weight": 3.0,
+                    "sample_weight": 1.0,
                     "cluster_id": cid,
                     "meta": meta,
                 },

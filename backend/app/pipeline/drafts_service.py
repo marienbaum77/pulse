@@ -22,8 +22,26 @@ def _publication_lock_key(channel_id: int, fingerprint: str) -> int:
 
 async def clear(project_id: int) -> int:
     """Удаляет незавершённые редакторские черновики, сохраняя утверждённую историю и активную генерацию."""
+    has_rejected = await db.fetchone(
+        "SELECT 1 FROM drafts WHERE project_id = %s AND status = 'rejected' AND NOT instant LIMIT 1",
+        (project_id,),
+    )
+    if has_rejected:
+        try:
+            await editorial_model.sync_examples(project_id)
+        except Exception:
+            pass
     async with db.pool.connection() as conn:
         async with conn.transaction():
+            if has_rejected:
+                await conn.execute(
+                    "UPDATE editorial_examples SET meta = COALESCE(meta, '{}'::jsonb) || '{\"preserved\": true}'::jsonb "
+                    "WHERE project_id = %s AND source_kind = 'editor_rejected' "
+                    "AND NULLIF(meta->>'draft_id', '')::bigint IN ("
+                    "  SELECT id FROM drafts WHERE project_id = %s AND status = 'rejected' AND NOT instant"
+                    ")",
+                    (project_id, project_id),
+                )
             cur = await conn.execute(
                 "DELETE FROM drafts WHERE project_id = %s AND status IN ('pending_review','rejected','failed') RETURNING cluster_ids",
                 (project_id,),
@@ -87,6 +105,8 @@ async def approve(draft_id: int, user_id: int | None, channel_ids: list[int] | N
                         "ON CONFLICT (draft_id, channel_id) DO NOTHING",
                         (draft_id, ch["id"], d["scheduled_for"]),
                     )
+    if user_id is not None:
+        await editorial_model.register_editorial_action(d["project_id"])
     await events.notify("draft", draft_id=draft_id, status="approved", project_id=d["project_id"])
     return True
 

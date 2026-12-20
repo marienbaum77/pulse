@@ -108,10 +108,13 @@ class Bot:
                  "Режим: ролики только из пересланных постов"]
         if self.tiktok.authorized and not self.tiktok.can_read_stats:
             lines.append(STATS_HINT)
-        names = {"inbox": "во входящих TikTok", "uploaded": "загружен в TikTok", "rendered": "только ролик (TikTok не подключён)",
-                 "failed": "ошибка", "skipped": "пропущен", "paused": "пропущен (пауза)"}
+        names = {"inbox": "во входящих TikTok", "processing": "TikTok обрабатывает — во входящих пока не подтверждён",
+                 "uploaded": "загружен в TikTok", "rendered": "только ролик (TikTok не подключён)",
+                 "failed": "ошибка TikTok", "published": "опубликован в TikTok", "skipped": "пропущен", "paused": "пропущен (пауза)"}
         for row in self.store.recent():
             state = "опубликован" if row["video_id"] else names.get(row["status"], row["status"])
+            if row["tiktok_status"] and row["status"] in ("processing", "failed"):
+                state += f" ({row['tiktok_status']})"
             last = stats_mod.latest(self.store, row["video_id"])
             numbers = f" — 👁 {last['views'] or 0} ♥ {last['likes'] or 0} 💬 {last['comments'] or 0}" if last else ""
             lines.append(f"• #{row['message_id']} {state}{numbers}: {(row['title'] or '')[:60]}"
@@ -195,12 +198,40 @@ class Bot:
         if self.tiktok.authorized:
             try:
                 publish_id = await self.tiktok.upload_to_inbox(video)
-                self.store.mark(post.chat_id, post.message_id, "inbox", publish_id=publish_id, uploaded_at=time.time())
-                note = "Ролик во «Входящих» TikTok: откройте уведомление в приложении, вставьте подпись и опубликуйте."
             except Exception as e:
                 log.warning("tiktok upload failed for %s: %s", post.message_id, e)
                 self.store.mark(post.chat_id, post.message_id, "failed", error=f"TikTok: {e}")
                 note = f"TikTok не принял ролик: {e}. Его можно загрузить вручную."
+            else:
+                try:
+                    status = await self.tiktok.wait_for_upload(publish_id)
+                except Exception as e:
+                    log.warning("tiktok status check failed for %s: %s", post.message_id, e)
+                    status = {"status": None, "fail_reason": str(e), "post_ids": []}
+                api_status = status.get("status")
+                if api_status == "SEND_TO_USER_INBOX":
+                    state = "inbox"
+                    note = "TikTok подтвердил ролик во «Входящих»: откройте уведомление в приложении, вставьте подпись и опубликуйте."
+                elif api_status == "PUBLISH_COMPLETE":
+                    state = "published"
+                    note = "TikTok сообщает, что ролик уже опубликован."
+                elif api_status == "FAILED":
+                    state = "failed"
+                    reason = status.get("fail_reason") or "TikTok сообщил об ошибке обработки"
+                    note = f"TikTok не обработал ролик ({reason}). Его можно загрузить вручную."
+                else:
+                    state = "processing"
+                    note = "TikTok принял файл, но ещё не подтвердил его во «Входящих». Проверьте /status через несколько минут."
+                self.store.mark(
+                    post.chat_id,
+                    post.message_id,
+                    state,
+                    error=status.get("fail_reason") if state == "failed" else None,
+                    publish_id=publish_id,
+                    uploaded_at=time.time(),
+                    tiktok_status=api_status,
+                    video_id=(status.get("post_ids") or [None])[0],
+                )
         note = f"{note}\n{SOUND_OWN if has_audio else SOUND_NONE}"
         if len(video) > UPLOAD_LIMIT:
             await self.notify(f"{note}\n(Ролик {len(video) // 1024 // 1024} МБ — больше лимита Telegram для ботов, копию сюда не прислать.)"

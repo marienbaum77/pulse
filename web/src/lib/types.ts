@@ -3,8 +3,6 @@ export interface User { id: number; email: string; role: Role; created_at?: stri
 
 export interface Project {
   id: number; name: string; topic: string; topic_aspects: string[]; language: string; tone: string; max_length: number;
-  /** Длина поста-разбора статьи: лонгрид из одного источника или статья в подборке. */
-  article_max_length: number;
   prompt_template: string; prompt_version: number; generation_mode: "llm" | "extractive" | "auto"; publish_mode: "review" | "auto" | "full_auto";
   window_hours: number; sim_threshold: number; topic_threshold: number; weights: Record<string, number>;
   context_items: number; context_sentences: number; min_items: number; auto_retry_unknown: boolean; show_sources: boolean; active: boolean;
@@ -127,4 +125,93 @@ export interface SourceSuggestion {
 export interface DiscoveryState {
   run: { status: "queued" | "running" | "done" | "failed"; started_at?: string; finished_at?: string; queries?: string[]; found?: number; error?: string } | null;
   suggestions: SourceSuggestion[];
+}
+
+export interface EditorialExampleItem {
+  cluster_id: number | null;
+  title: string;
+  decided_at: string | null;
+  kind: "draft" | "cluster" | "manual";
+}
+
+export interface SourceAffinity {
+  source_id: number;
+  name: string;
+  bonus: number;
+}
+
+export interface EditorialModelState {
+  stage: string;
+  interest_mode?: "llm" | "hybrid" | "local";
+  blend_weight?: number;
+  thresholds_ready?: boolean;
+  recommend_local?: boolean;
+  n_pos: number;
+  n_neg: number;
+  trained_n_pos?: number;
+  trained_n_neg?: number;
+  n_gold: number;
+  trained_at: string | null;
+  min_per_class?: number;
+  auto_approved_count?: number;
+  readiness_pct?: number;
+  quality_level?: "collecting" | "learning" | "ready";
+  shrink_factor?: number;
+  model_type?: string | null;
+  roc_auc?: number | null;
+  fold_mean_roc_auc?: number | null;
+  cv_split?: string | null;
+  last_retrain_rejected?: {
+    at?: string;
+    reason?: string;
+    challenger_roc_auc?: number | null;
+    challenger_model_type?: string | null;
+  } | null;
+  actions_since_train?: number;
+  actions_until_retrain?: number;
+  training_status?: "idle" | "queued" | "running";
+  recent_approved?: EditorialExampleItem[];
+  recent_rejected?: EditorialExampleItem[];
+  source_affinities?: SourceAffinity[];
+}
+
+export interface PipelineProgress {
+  stage: "idle" | "dedup" | "embedding" | "clustering" | "scoring" | string;
+  updated_at?: string;
+  done?: number;
+  total?: number;
+  items_per_sec?: number;
+  model?: string;
+  last_run?: {
+    embedded: number;
+    clustered: number;
+    new_clusters: number;
+    merged: number;
+    duplicates: number;
+    scored: number;
+    duration_sec: number;
+    finished_at: string;
+  };
+}
+
+export interface PipelineStatus {
+  progress: PipelineProgress;
+  queue: { new: number; enriching: number; embedded: number; clustered: number; duplicate: number };
+  active_jobs: { id: number; kind: string; status: string; created_at: string }[];
+  clustering_stats: {
+    open_clusters: number;
+    multi_item_clusters: number;
+    multi_source_clusters: number;
+    avg_cluster_size: number;
+    recent_merges: {
+      id: number;
+      title: string;
+      item_count: number;
+      source_count: number;
+      last_seen: string;
+      cohesion: number | null;
+    }[];
+  };
+  embed_model: string;
+  worker_online: boolean;
 }

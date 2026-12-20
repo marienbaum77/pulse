@@ -2,6 +2,7 @@ import json
 from datetime import datetime, timezone
 
 import numpy as np
+from psycopg.types.json import Jsonb
 import pytest
 
 from app import db
@@ -272,3 +273,460 @@ def test_taste_model_leakage_reproducibility_and_untrained_threshold():
     assert tm.taste_percentile(z_pos, [0.0] * 15) is None
     pct = tm.taste_percentile(z_pos, state1["window_z"])
     assert pct is not None and 0.0 <= pct <= 10.0
+
+    # 5. Двухуровневый стекинг (meta_model) обучается на OOF и даёт откалиброванные оценки 0..10
+    assert state1["model_type"] == "logreg_stack_v2"
+    assert isinstance(state1.get("meta_model"), dict)
+    assert len(state1["meta_model"]["w"]) == len(tm.META_FEATURE_NAMES)
+    pos_mask = np.asarray([r["label"] == 1 for r in dev_rows], dtype=bool)
+    neg_mask = np.asarray([r["label"] == 0 for r in dev_rows], dtype=bool)
+    meta_scores = tm.predict_taste_scores(
+        state1,
+        vecs,
+        pos_vecs=tm.l2_normalize(vecs[pos_mask]),
+        neg_vecs=tm.l2_normalize(vecs[neg_mask]),
+        query_ids=[r["cluster_id"] for r in dev_rows],
+        pos_ids=[r["cluster_id"] for r in dev_rows if r["label"] == 1],
+        neg_ids=[r["cluster_id"] for r in dev_rows if r["label"] == 0],
+        titles=["Релиз новой LLM"] * len(dev_rows),
+    )
+    assert meta_scores is not None
+    assert float(meta_scores[pos_mask].mean()) > float(meta_scores[neg_mask].mean())
+    assert np.all((meta_scores >= 0.0) & (meta_scores <= 10.0))
+
+
+@pytest.mark.usefixtures("clean")
+async def test_sync_examples_deduplicates_renamed_cluster_and_prefers_manual_label():
+    pid = await make_project(channel=False)
+    vec = np.zeros(256, dtype=np.float32)
+    vec[0] = 1.0
+    c_auto = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, first_seen, last_seen) VALUES (%s, 'Старый заголовок', now(), now()) RETURNING id",
+        (pid,),
+    )
+    c_man = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, first_seen, last_seen) VALUES (%s, 'Автозаголовок', now(), now()) RETURNING id",
+        (pid,),
+    )
+    for cid, suffix, title in ((c_auto["id"], "r1", "Старый заголовок"), (c_man["id"], "r2", "Автозаголовок")):
+        await db.execute(
+            "INSERT INTO items(project_id, url_hash, title, published_at, status, cluster_id, title_embedding) "
+            "VALUES (%s, %s, %s, now(), 'clustered', %s, %s)",
+            (pid, suffix, title, cid, vec),
+        )
+        await db.execute("INSERT INTO drafts(project_id, cluster_ids, status) VALUES (%s, %s, 'rejected')", (pid, [cid]))
+
+    await em.sync_examples(pid)
+    await db.execute("UPDATE clusters SET title = 'Новый заголовок' WHERE id = %s", (c_auto["id"],))
+    await db.execute(
+        "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, cluster_id, meta) "
+        "VALUES (%s, 1, 'editor_approved', 'Ручной эталон', %s, %s, %s)",
+        (pid, vec, c_man["id"], Jsonb({"manual_label": "true", "vector_source": "title"})),
+    )
+    await em.sync_examples(pid)
+
+    rows = await db.fetchall(
+        "SELECT cluster_id, label, hook_text, meta FROM editorial_examples WHERE project_id = %s ORDER BY cluster_id, id",
+        (pid,),
+    )
+    assert len(rows) == 2
+    by_cid = {int(r["cluster_id"]): r for r in rows}
+    assert by_cid[c_auto["id"]]["hook_text"] == "Новый заголовок"
+    assert by_cid[c_man["id"]]["label"] == 1
+    assert by_cid[c_man["id"]]["meta"].get("manual_label") == "true"
+
+
+def test_blend_hybrid_score_ignores_model_when_roc_auc_ci_not_above_half():
+    weak_state = {
+        "stage": "trained",
+        "blend_weight": 0.5,
+        "metrics": {"cv": {"roc_auc": 0.54, "roc_auc_ci": [0.48, 0.65]}},
+    }
+    assert tm.blend_hybrid_score(7.4, 9.8, weak_state) == 7.4
+
+    strong_state = {
+        "stage": "trained",
+        "blend_weight": 0.5,
+        "metrics": {"cv": {"roc_auc": 0.72, "roc_auc_ci": [0.55, 0.78]}},
+    }
+    assert tm.blend_hybrid_score(7.4, 9.8, strong_state) == 8.6
+
+
+@pytest.mark.usefixtures("clean")
+async def test_score_candidates_taste_penalizes_ood_low_topic_fit_and_low_pos_sim():
+    pid = await make_project(channel=False)
+    e0 = np.zeros(256, dtype=np.float32)
+    e0[0] = 1.0
+    e1 = np.zeros(256, dtype=np.float32)
+    e1[1] = 1.0
+    e2 = np.zeros(256, dtype=np.float32)
+    e2[2] = 1.0
+
+    for i in range(15):
+        await db.execute(
+            "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, meta) "
+            "VALUES (%s, 1, 'editor_approved', %s, %s, %s)",
+            (pid, f"Позитивный пример {i}", e0, Jsonb({"manual_label": "true", "vector_source": "title"})),
+        )
+        await db.execute(
+            "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, meta) "
+            "VALUES (%s, 0, 'editor_rejected', %s, %s, %s)",
+            (pid, f"Негативный пример {i}", e1, Jsonb({"manual_label": "true", "vector_source": "title"})),
+        )
+
+    for i in range(22):
+        mix = (0.2 + 0.6 * (i % 5) / 4.0) * e0 + (0.8 - 0.6 * (i % 5) / 4.0) * e1
+        c = await db.fetchone(
+            "INSERT INTO clusters(project_id, title, first_seen, last_seen, score_breakdown) "
+            "VALUES (%s, %s, now(), now(), %s) RETURNING id",
+            (pid, f"Оконный сюжет {i}", Jsonb({"topic_fit": {"value": 0.55}})),
+        )
+        await db.execute(
+            "INSERT INTO items(project_id, url_hash, title, published_at, status, cluster_id, title_embedding) "
+            "VALUES (%s, %s, %s, now(), 'clustered', %s, %s)",
+            (pid, f"win-{i}", f"Оконный сюжет {i}", c["id"], mix),
+        )
+
+    c_in = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, first_seen, last_seen, score_breakdown) "
+        "VALUES (%s, 'Целевой релиз ИИ-модели', now(), now(), %s) RETURNING id",
+        (pid, Jsonb({"topic_fit": {"value": 0.65}})),
+    )
+    await db.execute(
+        "INSERT INTO items(project_id, url_hash, title, published_at, status, cluster_id, title_embedding) "
+        "VALUES (%s, 'cand-in', 'Целевой релиз ИИ-модели', now(), 'clustered', %s, %s)",
+        (pid, c_in["id"], e0),
+    )
+
+    c_ood = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, first_seen, last_seen, score_breakdown) "
+        "VALUES (%s, 'Премьера нового фильма', now(), now(), %s) RETURNING id",
+        (pid, Jsonb({"topic_fit": {"value": 0.20}})),
+    )
+    await db.execute(
+        "INSERT INTO items(project_id, url_hash, title, published_at, status, cluster_id, title_embedding) "
+        "VALUES (%s, 'cand-ood', 'Премьера нового фильма', now(), 'clustered', %s, %s)",
+        (pid, c_ood["id"], e2),
+    )
+
+    w = np.zeros(256, dtype=float)
+    w[0] = 1.0
+    w[1] = -1.0
+    project_strong = {
+        "id": pid,
+        "editorial_model_state": {
+            "stage": "trained",
+            "w": w.tolist(),
+            "b": 0.0,
+            "metrics": {"cv": {"roc_auc": 0.82, "roc_auc_ci": [0.70, 0.92]}},
+        },
+    }
+    scores = await tm.score_candidates_taste(project_strong, [c_in["id"], c_ood["id"]])
+    assert scores[c_in["id"]] >= 7.0
+    assert scores[c_ood["id"]] < 5.0
+    assert scores[c_ood["id"]] < scores[c_in["id"]]
+
+    project_weak = {
+        "id": pid,
+        "editorial_model_state": {
+            "stage": "trained",
+            "w": w.tolist(),
+            "b": 0.0,
+            "metrics": {"cv": {"roc_auc": 0.52, "roc_auc_ci": [0.45, 0.60]}},
+        },
+    }
+    weak_scores = await tm.score_candidates_taste(project_weak, [c_in["id"]])
+    assert weak_scores[c_in["id"]] < 6.0
+
+    # Калиброванный порог z_floor_8 не пропускает на 8+ в «слабый» день, даже если сюжет лучший в окне
+    project_gated = {
+        "id": pid,
+        "editorial_model_state": {
+            "stage": "trained",
+            "w": w.tolist(),
+            "b": 0.0,
+            "z_floor_7": 4.0,
+            "z_floor_8": 5.0,
+            "metrics": {"cv": {"roc_auc": 0.82, "roc_auc_ci": [0.70, 0.92]}},
+        },
+    }
+    gated_scores = await tm.score_candidates_taste(project_gated, [c_in["id"]])
+    assert gated_scores[c_in["id"]] < 8.0
+
+
+@pytest.mark.usefixtures("clean")
+async def test_sync_examples_includes_excluded_clusters_unsent_approved_and_preserves_cleared():
+    from app.pipeline import drafts_service
+
+    pid = await make_project(channel=False)
+    vec = np.zeros(256, dtype=np.float32)
+    vec[0] = 1.0
+
+    c_app = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, state, first_seen, last_seen) VALUES (%s, 'Одобренный без отправки', 'drafted', now(), now()) RETURNING id",
+        (pid,),
+    )
+    c_exc = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, state, first_seen, last_seen) VALUES (%s, 'Исключённый сюжет', 'excluded', now(), now()) RETURNING id",
+        (pid,),
+    )
+    c_rej = await db.fetchone(
+        "INSERT INTO clusters(project_id, title, state, first_seen, last_seen) VALUES (%s, 'Отклонённый и очищенный', 'excluded', now(), now()) RETURNING id",
+        (pid,),
+    )
+    for cid, h, title in (
+        (c_app["id"], "h-app-unsent", "Одобренный без отправки"),
+        (c_exc["id"], "h-exc", "Исключённый сюжет"),
+        (c_rej["id"], "h-rej-clr", "Отклонённый и очищенный"),
+    ):
+        await db.execute(
+            "INSERT INTO items(project_id, url_hash, title, published_at, status, cluster_id, title_embedding) "
+            "VALUES (%s, %s, %s, now(), 'clustered', %s, %s)",
+            (pid, h, title, cid, vec),
+        )
+
+    await db.execute(
+        "INSERT INTO drafts(project_id, cluster_ids, status, instant, approved_by) VALUES (%s, %s, 'approved', false, 1)",
+        (pid, [c_app["id"]]),
+    )
+    await db.execute(
+        "INSERT INTO drafts(project_id, cluster_ids, status, instant) VALUES (%s, %s, 'rejected', false)",
+        (pid, [c_rej["id"]]),
+    )
+
+    await drafts_service.clear(pid)
+    assert not await db.fetchall("SELECT 1 FROM drafts WHERE project_id = %s AND status = 'rejected'", (pid,))
+
+    await em.sync_examples(pid)
+    rows = await db.fetchall("SELECT hook_text, label, source_kind FROM editorial_examples WHERE project_id = %s", (pid,))
+    by_hook = {r["hook_text"]: (int(r["label"]), r["source_kind"]) for r in rows}
+    assert by_hook == {
+        "Одобренный без отправки": (1, "editor_approved"),
+        "Исключённый сюжет": (0, "editor_rejected"),
+        "Отклонённый и очищенный": (0, "editor_rejected"),
+    }
+
+    summary = await em.live_editorial_summary(pid)
+    assert summary["n_pos"] == 1
+    assert summary["n_neg"] == 2
+
+
+def test_tie_aware_average_precision_and_precision_at_k_match_sklearn():
+    from sklearn.metrics import average_precision_score, roc_auc_score
+
+    # 1. Константные оценки должны давать AP = P@k = доле позитивов (~0.1887 на 10/53), независимо от порядка строк
+    y_const = np.array([1] * 10 + [0] * 43, dtype=int)
+    s_const = np.full(53, 5.0, dtype=float)
+    expected_prev = 10.0 / 53.0
+    assert abs(tm.prevalence_baseline(y_const) - expected_prev) < 1e-12
+    assert abs(tm.average_precision(y_const, s_const) - expected_prev) < 1e-12
+    assert abs(tm.average_precision(y_const, s_const) - average_precision_score(y_const, s_const)) < 1e-12
+    assert abs(tm.pr_auc_trapezoid(y_const, s_const) - expected_prev) < 1e-12
+    assert abs(tm.precision_at_k(y_const, s_const, 5) - expected_prev) < 1e-12
+    assert abs(tm.precision_at_k(y_const, s_const, 10) - expected_prev) < 1e-12
+    assert abs(tm.roc_auc(y_const, s_const) - 0.5) < 1e-12
+
+    # 2. Инвариантность к перестановкам строк при наличии одинаковых оценок (связок)
+    rng = np.random.default_rng(123)
+    for _ in range(30):
+        y = rng.integers(0, 2, size=53)
+        if y.sum() == 0 or y.sum() == len(y):
+            y[0], y[1] = 1, 0
+        # Дискретные оценки с множественными связками (как у LLM 1..10 или квантованных моделей)
+        s = rng.integers(0, 6, size=53).astype(float)
+        ap_ref = float(average_precision_score(y, s))
+        roc_ref = float(roc_auc_score(y, s))
+        ap_val = tm.average_precision(y, s)
+        roc_val = tm.roc_auc(y, s)
+        p5_val = tm.precision_at_k(y, s, 5)
+        p10_val = tm.precision_at_k(y, s, 10)
+        assert abs(ap_val - ap_ref) < 1e-12
+        assert abs(roc_val - roc_ref) < 1e-12
+
+        perm = rng.permutation(len(y))
+        assert abs(tm.average_precision(y[perm], s[perm]) - ap_val) < 1e-12
+        assert abs(tm.pr_auc_trapezoid(y[perm], s[perm]) - tm.pr_auc_trapezoid(y, s)) < 1e-12
+        assert abs(tm.roc_auc(y[perm], s[perm]) - roc_val) < 1e-12
+        assert abs(tm.precision_at_k(y[perm], s[perm], 5) - p5_val) < 1e-12
+        assert abs(tm.precision_at_k(y[perm], s[perm], 10) - p10_val) < 1e-12
+
+
+def test_confidence_shrink_factor_preserves_ranking_above_half():
+    assert tm.confidence_shrink_factor(None) == 0.0
+    assert tm.confidence_shrink_factor({"stage": "untrained"}) == 0.0
+    assert tm.confidence_shrink_factor({
+        "stage": "trained",
+        "metrics": {"cv": {"roc_auc": 0.72, "roc_auc_ci": [0.55, 0.88]}},
+    }) == 1.0
+    assert tm.confidence_shrink_factor({
+        "stage": "trained",
+        "metrics": {"cv": {"roc_auc": 0.45, "roc_auc_ci": [0.25, 0.65]}},
+    }) == 0.0
+    mid = tm.confidence_shrink_factor({
+        "stage": "trained",
+        "metrics": {"cv": {"roc_auc": 0.575, "roc_auc_ci": [0.42, 0.73]}},
+    })
+    assert abs(mid - 0.5) < 1e-4
+
+
+def test_grouped_cv_falls_back_to_stratified_when_temporal_blocks_degenerate():
+    # Имитируем пакетную разметку (как в проекте «Игры»): 89 записей (19+/70-),
+    # где часть временных блоков одноклассовые и доля позитивов резко скачет между днями.
+    rng = np.random.default_rng(7)
+    rows = []
+    # Блок 0: 15 негативов; блок 1: 4+/11-; блок 2: 12+/3-; блок 3: 1+/14-; блок 4: 2+/13-; хвост: 14 негативов
+    schedule = (
+        [0] * 15
+        + [1] * 4 + [0] * 11
+        + [1] * 12 + [0] * 3
+        + [1] * 1 + [0] * 14
+        + [1] * 2 + [0] * 13
+        + [0] * 14
+    )
+    assert len(schedule) == 89 and sum(schedule) == 19
+    for idx, label in enumerate(schedule):
+        day = 1 + (idx // 5)
+        rows.append({
+            "cluster_id": 1000 + idx,
+            "event_group": f"eg_{idx}",
+            "label": label,
+            "published_at": f"2026-12-{min(28, day):02d}T12:00:00+00:00",
+            "meta": {"vector_source": "title", "decided_at": f"2026-12-{min(28, day):02d}T12:00:00+00:00"},
+        })
+    y = np.asarray(schedule, dtype=int)
+    splits, split_kind = tm.build_grouped_cv_splits_with_kind(rows, y, n_splits=5)
+    assert split_kind == "stratified_group by event_group on dev"
+    covered = set()
+    for tr_idx, va_idx in splits:
+        tr_groups = {rows[i]["event_group"] for i in tr_idx}
+        va_groups = {rows[i]["event_group"] for i in va_idx}
+        assert not (tr_groups & va_groups)
+        covered.update(va_idx.tolist())
+    assert len(covered) >= int(0.8 * len(rows))
+
+    signal = np.zeros(64, dtype=np.float64)
+    signal[0] = 1.0
+    vecs = np.asarray([
+        rng.normal(scale=0.8, size=64) + (1.2 if r["label"] == 1 else -0.4) * signal
+        for r in rows
+    ], dtype=np.float32)
+    state = tm.fit_taste_model(rows, vecs, seed=42)
+    cv = state["metrics"]["cv"]
+    assert cv["split"] == "stratified_group by event_group on dev"
+    assert cv["roc_auc"] > 0.65
+    assert cv["roc_auc_ci"][0] > 0.50
+
+
+def test_meta_model_selection_falls_back_to_l1_when_l2_degrades(monkeypatch):
+    rng = np.random.default_rng(11)
+    rows = [
+        {
+            "cluster_id": i,
+            "event_group": f"g_{i}",
+            "label": 1 if i % 3 == 0 else 0,
+            "published_at": f"2026-10-{(i % 28) + 1:02d}T12:00:00+00:00",
+            "meta": {"vector_source": "title", "source_id": 1 + (i % 4)},
+        }
+        for i in range(60)
+    ]
+    signal = np.zeros(64, dtype=np.float64)
+    signal[0] = 1.0
+    vecs = np.asarray([
+        rng.normal(scale=0.7, size=64) + (1.5 if r["label"] == 1 else -1.0) * signal
+        for r in rows
+    ], dtype=np.float32)
+
+    orig_build = tm.build_meta_features
+
+    def _corrupted_meta(z_lin, top3_pos, top3_neg, source_priors, topic_fits, source_counts, titles):
+        mat = orig_build(z_lin, top3_pos, top3_neg, source_priors, topic_fits, source_counts, titles)
+        # Инвертируем z_lin, имитируя переобученный / инвертированный 2-й уровень
+        mat[:, 0] = -mat[:, 0]
+        return mat
+
+    monkeypatch.setattr(tm, "build_meta_features", _corrupted_meta)
+    state = tm.fit_taste_model(rows, vecs, seed=42)
+    assert state["stage"] == "trained"
+    assert state["model_type"] == "logreg_l2"
+    assert state["meta_model"] is None
+    assert state["metrics"]["cv"]["roc_auc"] > 0.70
+
+
+@pytest.mark.usefixtures("clean")
+async def test_train_taste_project_keeps_validated_champion_on_regression():
+    pid = await make_project(channel=False)
+    w_champ = np.zeros(256, dtype=float)
+    w_champ[0] = 1.0
+    champion = {
+        "stage": "trained",
+        "model_type": "logreg_l2",
+        "version": "20261201000000",
+        "trained_at": "2026-12-01T00:00:00+00:00",
+        "dim": 256,
+        "w": w_champ.tolist(),
+        "b": 0.0,
+        "window_z": [0.0] * 25,
+        "metrics": {
+            "n_pos": 20,
+            "n_neg": 20,
+            "cv": {"roc_auc": 0.78, "roc_auc_ci": [0.62, 0.90], "n_test": 40, "n_folds": 4},
+        },
+    }
+    await db.execute(
+        "UPDATE projects SET editorial_model_state = %s, editorial_actions_since_train = 7 WHERE id = %s",
+        (Jsonb(champion), pid),
+    )
+
+    # Добавляем полностью неразделимые шумовые векторы (одинаковые для обоих классов -> ROC-AUC ~ 0.50)
+    rng = np.random.default_rng(19)
+    for i in range(15):
+        v = rng.normal(size=256).astype(np.float32)
+        await db.execute(
+            "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, meta) "
+            "VALUES (%s, 1, 'editor_approved', %s, %s, %s)",
+            (pid, f"Шумовой плюс {i}", v, Jsonb({"vector_source": "title", "decided_at": f"2026-12-{(i % 20) + 1:02d}T10:00:00+00:00"})),
+        )
+        await db.execute(
+            "INSERT INTO editorial_examples(project_id, label, source_kind, hook_text, hook_embedding, meta) "
+            "VALUES (%s, 0, 'editor_rejected', %s, %s, %s)",
+            (pid, f"Шумовой минус {i}", v, Jsonb({"vector_source": "title", "decided_at": f"2026-12-{(i % 20) + 1:02d}T11:00:00+00:00"})),
+        )
+
+    result = await tm.train_taste_project(pid, seed=42)
+    assert result["version"] == "20261201000000"
+    assert result["metrics"]["cv"]["roc_auc"] == 0.78
+    assert isinstance(result.get("last_retrain_rejected"), dict)
+    assert result["last_retrain_rejected"]["reason"] in {"challenger_roc_at_or_below_chance", "cv_regression"}
+
+    proj = await db.fetchone("SELECT editorial_model_state, editorial_actions_since_train FROM projects WHERE id = %s", (pid,))
+    assert proj["editorial_actions_since_train"] == 0
+    assert proj["editorial_model_state"]["version"] == "20261201000000"
+
+
+@pytest.mark.usefixtures("clean")
+async def test_auto_publish_does_not_trigger_retrain_by_default_and_retrain_debounces(monkeypatch):
+    monkeypatch.delenv("EDITORIAL_INCLUDE_AUTO_PUBLISHED", raising=False)
+    assert em.include_auto_published_enabled() is False
+
+    pid = await make_project(channel=False)
+    await db.execute(
+        "UPDATE projects SET editorial_model_state = %s WHERE id = %s",
+        (Jsonb({"stage": "trained", "version": "20261201000000", "dim": 256, "w": [0.1] * 256}), pid),
+    )
+
+    for _ in range(8):
+        await em.register_editorial_action(pid)
+
+    jobs_rows = await db.fetchall(
+        "SELECT id, status, run_at > now() + interval '10 seconds' AS delayed FROM jobs "
+        "WHERE kind = 'train_editorial_model' AND payload->>'project_id' = %s",
+        (str(pid),),
+    )
+    assert len(jobs_rows) == 1
+    assert jobs_rows[0]["status"] == "queued"
+    assert jobs_rows[0]["delayed"] is True
+
+    proj = await db.fetchone("SELECT editorial_actions_since_train FROM projects WHERE id = %s", (pid,))
+    # После постановки задачи на 5-м действии ещё 3 клика увеличили счётчик до 3,
+    # но дублирующая задача в очередь не добавилась.
+    assert proj["editorial_actions_since_train"] == 3

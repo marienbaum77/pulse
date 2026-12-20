@@ -82,6 +82,27 @@ async def maintenance() -> None:
         "AND NOT EXISTS (SELECT 1 FROM drafts d WHERE c.id = ANY(d.cluster_ids))",
         (days,),
     )
+    # У проигнорированных и дублирующих материалов векторы больше не используются — освобождаем память и место в БД.
+    await db.execute(
+        "UPDATE items SET embedding = NULL, title_embedding = NULL "
+        "WHERE status IN ('ignored', 'duplicate') AND (embedding IS NOT NULL OR title_embedding IS NOT NULL)"
+    )
+    # То же для старых закрытых сюжетов без черновиков, вышедших за пределы окна кластеризации и модели вкуса.
+    await db.execute(
+        "UPDATE items i SET embedding = NULL, title_embedding = NULL "
+        "FROM clusters c JOIN projects p ON p.id = c.project_id "
+        "WHERE i.cluster_id = c.id AND (i.embedding IS NOT NULL OR i.title_embedding IS NOT NULL) "
+        "AND c.state IN ('closed', 'excluded') "
+        "AND c.last_seen < now() - make_interval(hours => CASE WHEN c.mode = 'curated' THEN GREATEST(p.curated_window_hours, 72) ELSE GREATEST(p.window_hours, 72) END) "
+        "AND NOT EXISTS (SELECT 1 FROM drafts d WHERE c.id = ANY(d.cluster_ids))"
+    )
+    await db.execute(
+        "UPDATE clusters c SET centroid = NULL "
+        "FROM projects p WHERE c.project_id = p.id AND c.centroid IS NOT NULL "
+        "AND c.state IN ('closed', 'excluded') "
+        "AND c.last_seen < now() - make_interval(hours => CASE WHEN c.mode = 'curated' THEN GREATEST(p.curated_window_hours, 72) ELSE GREATEST(p.window_hours, 72) END) "
+        "AND NOT EXISTS (SELECT 1 FROM drafts d WHERE c.id = ANY(d.cluster_ids))"
+    )
     await db.execute("DELETE FROM jobs WHERE status IN ('done', 'failed') AND finished_at < now() - interval '7 days'")
     # Память о виденном curated-контенте держим год: дольше старые ссылки поиск почти не возвращает.
     await db.execute("DELETE FROM content_seen WHERE seen_at < now() - interval '365 days'")

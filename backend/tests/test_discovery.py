@@ -44,8 +44,10 @@ def fake_web(monkeypatch):
 
 async def _project() -> int:
     pid = await make_project()
-    await db.execute("UPDATE projects SET content_profile = 'curated', topic_aspects = %s WHERE id = %s",
-                     ('["индексы баз данных", "репликация"]', pid))
+    await db.execute(
+        "UPDATE projects SET content_profile = 'curated', topic = 'индексы баз данных, репликация', topic_aspects = '[]'::jsonb WHERE id = %s",
+        (pid,),
+    )
     return pid
 
 

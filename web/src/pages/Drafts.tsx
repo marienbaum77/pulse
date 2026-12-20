@@ -279,10 +279,10 @@ function DraftEditor({ id, project, onDecided }: { id: number; project: Project;
     onError: fail,
   });
   const image = useMutation({
-    mutationFn: (patch: { remove_image?: boolean; remove_video?: boolean; remove_reply?: boolean; remove_extra_images?: boolean; image_item_id?: number }) =>
+    mutationFn: (patch: { remove_image?: boolean; remove_video?: boolean; remove_reply?: boolean; remove_extra_images?: boolean; remove_extra_image_index?: number; image_item_id?: number }) =>
       api(`/drafts/${id}`, { method: "PATCH", body: patch }),
     onSuccess: (_r, patch) => {
-      toast(patch.remove_reply ? "Пост выйдет отдельным сообщением" : patch.remove_video ? "Ролик убран" : patch.remove_extra_images ? "Пост выйдет с одной картинкой" : "Картинка обновлена");
+      toast(patch.remove_reply ? "Пост выйдет отдельным сообщением" : patch.remove_video ? "Ролик убран" : patch.remove_extra_images ? "Пост выйдет с одной картинкой" : patch.remove_extra_image_index != null ? "Иллюстрация удалена" : "Картинка обновлена");
       refresh();
     },
     onError: fail,
@@ -326,19 +326,44 @@ function DraftEditor({ id, project, onDecided }: { id: number; project: Project;
           )}
           {d.image_url && (
             <figure className="mb-3">
-              <Thumb key={`${d.id}-${d.updated_at}`} src={`/drafts/${d.id}/image?v=${encodeURIComponent(d.updated_at)}`} className="w-full max-h-80" />
-              {editable && (
-                <figcaption className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5">
-                  <button className="btn btn-sm" onClick={() => image.mutate({ remove_image: true })} disabled={busy}><ImageOff size={14} />Убрать картинку</button>
-                  <span className="hint">Пост выйдет без иллюстрации — так лучше, если картинка не по теме или низкого качества.</span>
-                </figcaption>
-              )}
+              <div className="group relative">
+                <Thumb key={`${d.id}-${d.updated_at}`} src={`/drafts/${d.id}/image?v=${encodeURIComponent(d.updated_at)}`} className="w-full max-h-80" />
+                {editable && (
+                  <button
+                    type="button"
+                    className="btn btn-sm absolute right-1 top-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
+                    onClick={() => image.mutate({ remove_image: true })}
+                    disabled={busy}
+                    aria-label="Убрать обложку"
+                    title="Убрать обложку"
+                  >
+                    <ImageOff size={14} />
+                  </button>
+                )}
+              </div>
+              {editable && <figcaption className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5"><span className="hint">{d.extra_images.length ? "Следующая иллюстрация станет обложкой." : "Пост выйдет без иллюстрации — так лучше, если картинка не по теме или низкого качества."}</span></figcaption>}
             </figure>
           )}
           {d.image_url && d.extra_images.length > 0 && (
             <figure className="mb-3">
               <div className="grid grid-cols-3 gap-2">
-                {d.extra_images.map((_, n) => <Thumb key={`x-${d.id}-${n}-${d.updated_at}`} src={`/drafts/${d.id}/extra/${n}?v=${encodeURIComponent(d.updated_at)}`} className="w-full h-28" />)}
+                {d.extra_images.map((_, n) => (
+                  <div key={`x-${d.id}-${n}-${d.updated_at}`} className="group relative">
+                    <Thumb src={`/drafts/${d.id}/extra/${n}?v=${encodeURIComponent(d.updated_at)}`} className="w-full h-28" />
+                    {editable && (
+                      <button
+                        type="button"
+                        className="btn btn-sm absolute right-1 top-1 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
+                        onClick={() => image.mutate({ remove_extra_image_index: n })}
+                        disabled={busy}
+                        aria-label={`Убрать иллюстрацию ${n + 1}`}
+                        title="Убрать эту иллюстрацию"
+                      >
+                        <ImageOff size={14} />
+                      </button>
+                    )}
+                  </div>
+                ))}
               </div>
               <figcaption className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-1.5">
                 {editable && <button className="btn btn-sm" onClick={() => image.mutate({ remove_extra_images: true })} disabled={busy}><ImageOff size={14} />Только обложка</button>}
